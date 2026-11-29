@@ -32,6 +32,7 @@ export interface LiveContextAnnotation {
 	reason: string;
 	futureAction: string;
 	retention: LiveContextRetention;
+	purpose?: "cleanup-resume";
 	createdAt: string;
 	resolvedAt?: string;
 	resolution?: string;
@@ -143,6 +144,7 @@ export function createAnnotation(options: {
 	reason: string;
 	futureAction: string;
 	retention: LiveContextRetention;
+	purpose?: "cleanup-resume";
 	createdAt?: string;
 }): LiveContextAnnotation {
 	const existingIds = new Set(options.existingIds);
@@ -157,6 +159,7 @@ export function createAnnotation(options: {
 		reason: options.reason,
 		futureAction: options.futureAction,
 		retention: options.retention,
+		...(options.purpose ? { purpose: options.purpose } : {}),
 		createdAt: options.createdAt ?? new Date().toISOString(),
 	};
 	JSON.stringify(annotation);

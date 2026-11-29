@@ -1,0 +1,179 @@
+import { digestMessages, renderMessage } from "./context-document.ts";
+import type { BranchEntryLike } from "./projection.ts";
+import type { ContextEditTrace, LiveContextMessage } from "./types.ts";
+
+export const CLEANUP_REMINDER = "pi-clm-cleanup-reminder";
+export const CLEANUP_RESOLVED = "pi-clm-cleanup-resolved";
+export const CLEANUP_RESUME_GUIDANCE = "Before the first mirror edit of an in-context tidy, create one live_context_annotate continuity note with purpose=cleanup-resume. Anchor it to the task you are interrupting. Put your exact next work action in futureAction. Reuse it through retries. After the commit, resume that action and resolve the note once back on task; newer user instructions take precedence.";
+
+export const TOOL_TIDY_GUIDANCE = "Use the full output as long as the investigation needs it. Once you have the evidence you need, shorten this result in place while it is recent. Keep the source, finding, and any exact details you will use again.";
+const EARLIER_TOOL_GUIDANCE = "Once you have the evidence you need, consider tidying this result now while the cached prefix before it is still reusable.";
+
+interface Warning {
+	ref: string;
+	label: string;
+}
+
+interface Reminder {
+	ref: string;
+	turn: number;
+}
+
+export function reminder(message: LiveContextMessage): Reminder | undefined {
+	if (message.role !== "custom" || message.customType !== CLEANUP_REMINDER) return undefined;
+	const details = message.details as Partial<Reminder> | undefined;
+	if (typeof details?.ref !== "string" || !Number.isSafeInteger(details.turn)) return undefined;
+	return details as Reminder;
+}
+
+/** Older sessions persisted the exact arrival trailer but no eligibility flag. */
+function hasPreviousToolWarning(source: LiveContextMessage): boolean {
+	if (source.role !== "toolResult" || !Array.isArray(source.content)) return false;
+	const parts = source.content.filter(part => part?.type === "text" && typeof part.text === "string");
+	const last: string | undefined = parts.at(-1)?.text;
+	if (!last) return false;
+	const start = last.lastIndexOf("\n[pi-clm] Large tool result (");
+	if (start < 0) return false;
+	const trailer = last.slice(start + 1).replace(/\n\[context: ~[\d,]+ of [\d,]+ tokens after this result\]$/, "");
+	const count = parts.reduce((sum, part) => sum + part.text.length, 0) - (last.length - start);
+	const prefix = `[pi-clm] Large tool result (${count.toLocaleString("en-US")} characters). `;
+	return trailer === prefix + TOOL_TIDY_GUIDANCE || trailer === prefix + EARLIER_TOOL_GUIDANCE;
+}
+
+/** References are assigned by the verified Pi ledger, with separate IDs even for byte-identical messages. */
+export class CleanupWarnings {
+	private readonly warnings = new WeakMap<LiveContextMessage, Warning>();
+	readonly resolved = new Set<string>();
+
+	bind(raw: LiveContextMessage[], entries: BranchEntryLike[]): void {
+		let index = 0;
+		for (const entry of entries) {
+			for (let offset = 0; offset < entry.messages.length; offset++) {
+				const source = raw[index++];
+				if (!source || (source.role !== "assistant" && source.role !== "toolResult")) continue;
+				if (source.clmCleanupWarning !== true && !hasPreviousToolWarning(source)) continue;
+				const ref = `warn-${entry.id}-${digestMessages([source]).slice(0, 12)}`;
+				if (this.resolved.has(ref)) continue;
+				this.warnings.set(source, { ref, label: source.role === "assistant" ? "reasoning" : `${source.toolName} result` });
+			}
+		}
+	}
+
+	blockId = (source: LiveContextMessage): string | undefined => {
+		const ref = this.warnings.get(source)?.ref;
+		return ref && !this.resolved.has(ref) ? ref : undefined;
+	};
+
+	/** A configured cap can change a source's presentation without resolving it. */
+	inheritRepresentations(before: LiveContextMessage[], after: LiveContextMessage[]): void {
+		if (before === after) return;
+		for (let i = 0; i < before.length; i++) {
+			const warning = this.warnings.get(before[i]);
+			if (warning && before[i] !== after[i]) this.warnings.set(after[i], warning);
+		}
+	}
+
+	due(visible: LiveContextMessage[], turn: number): Array<{ customType: string; content: string; display: false; details: Reminder }> {
+		const targets = new Map<string, Warning>();
+		const latest = new Map<string, number>();
+		for (const message of visible) {
+			const warning = this.warnings.get(message);
+			if (warning && !this.resolved.has(warning.ref)) targets.set(warning.ref, warning);
+			const item = reminder(message);
+			if (item) latest.set(item.ref, item.turn);
+		}
+		const repeat = [...targets.keys()].some(ref => latest.has(ref) && turn - latest.get(ref)! >= 4);
+		return [...targets.values()].filter(({ ref }) => repeat || !latest.has(ref)).map(({ ref, label }) => ({
+			customType: CLEANUP_REMINDER,
+			content: `[CLM tidy] ${ref} (${label}). Once its finding is enough, shorten this block in place. Before tidying, save your next work action in one cleanup-resume continuity note.`,
+			display: false,
+			details: { ref, turn },
+		}));
+	}
+
+	withoutResolved(messages: LiveContextMessage[]): LiveContextMessage[] {
+		return messages.filter(message => {
+			const item = reminder(message);
+			return !item || !this.resolved.has(item.ref);
+		});
+	}
+
+	/** Suppress resolved notices, including ones appended while a draft was queued. */
+	visible(messages: LiveContextMessage[], pending: readonly string[] = []): LiveContextMessage[] {
+		const targets = new Set(messages.map(this.blockId));
+		return messages.filter(message => {
+			const item = reminder(message);
+			return !item || (targets.has(item.ref) && !this.resolved.has(item.ref) && !pending.includes(item.ref));
+		});
+	}
+
+	/** The mirror omits managed reminders. Reinsert survivors at their original conversation boundaries. */
+	project(original: LiveContextMessage[], edited: LiveContextMessage[], trace: ContextEditTrace): {
+		messages: LiveContextMessage[]; resolved: string[]; trace: ContextEditTrace;
+	} {
+		const sources = original.filter(message => !reminder(message));
+		const resolved = new Set<string>();
+		const positions: Array<number | undefined> = [];
+		for (const row of trace.sources) {
+			const source = sources[row.sourceIndex];
+			const warning = this.warnings.get(source);
+			positions[row.sourceIndex] = row.outputIndex;
+			if (!warning || this.resolved.has(warning.ref)) continue;
+			const after = row.outputIndex === undefined ? undefined : edited[row.outputIndex];
+			if (!after || (after !== source && renderMessage(after) !== renderMessage(source))) resolved.add(warning.ref);
+			else this.warnings.set(after, warning);
+		}
+		if (sources.length === original.length) return { messages: edited, resolved: [...resolved], trace };
+
+		// For every original boundary, find the range in which a reminder can stay
+		// between the same surviving messages. This also handles several rounds at one gap.
+		const left = [0];
+		const right: number[] = [];
+		right[sources.length] = edited.length;
+		for (let i = 0; i < sources.length; i++) {
+			left[i + 1] = Math.max(left[i], (positions[i] ?? -1) + 1);
+			const j = sources.length - 1 - i;
+			right[j] = Math.min(right[j + 1], positions[j] ?? edited.length);
+		}
+		const gaps = new Map<number, number[]>();
+		const originalIndexes: number[] = [];
+		const noticeTrace: ContextEditTrace["sources"] = [];
+		for (const [sourceIndex, message] of original.entries()) {
+			const item = reminder(message);
+			if (!item) {
+				originalIndexes.push(sourceIndex);
+				continue;
+			}
+			if (resolved.has(item.ref)) {
+				noticeTrace.push({ sourceIndex, kind: "removed" });
+				continue;
+			}
+			const boundary = originalIndexes.length;
+			const gap = left[boundary];
+			if (gap > right[boundary]) throw new Error("This reorder crosses an outstanding cleanup reminder. Keep blocks on their original sides or tidy its target first.");
+			if (edited[gap]?.role === "toolResult") throw new Error("This edit would place a cleanup reminder inside a tool-call group. Keep the group together.");
+			const list = gaps.get(gap) ?? [];
+			list.push(sourceIndex);
+			gaps.set(gap, list);
+		}
+		const messages: LiveContextMessage[] = [];
+		const indexes: number[] = [];
+		for (let i = 0; i <= edited.length; i++) {
+			for (const sourceIndex of gaps.get(i) ?? []) {
+				noticeTrace.push({ sourceIndex, outputIndex: messages.length, kind: "kept" });
+				messages.push(original[sourceIndex]);
+			}
+			if (i < edited.length) {
+				indexes.push(messages.length);
+				messages.push(edited[i]);
+			}
+		}
+		const traced = trace.sources.map(row => ({ ...row, sourceIndex: originalIndexes[row.sourceIndex],
+			...(row.outputIndex === undefined ? {} : { outputIndex: indexes[row.outputIndex] }) }));
+		return { messages, resolved: [...resolved], trace: {
+			...trace, sourceMessageCount: original.length, outputMessageCount: messages.length,
+			sources: traced.concat(noticeTrace).sort((a,b) => a.sourceIndex - b.sourceIndex),
+			additions: trace.additions.map(row => ({ ...row, outputIndex: indexes[row.outputIndex] })),
+		} };
+	}
+}

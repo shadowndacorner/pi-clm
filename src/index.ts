@@ -41,6 +41,7 @@ import {
 	type LiveContextAnnotation,
 	type LiveContextRetention,
 } from "./continuity.ts";
+import { CleanupWarnings, CLEANUP_REMINDER, CLEANUP_RESOLVED, TOOL_TIDY_GUIDANCE, reminder } from "./cleanup.ts";
 import { MirrorStore } from "./mirror-store.ts";
 import { installedForSteeringSync } from "./icl/skills-registry.ts";
 import { attachSubagentsAdapter } from "./icl/subagents-adapter.ts";
@@ -145,6 +146,7 @@ const AnnotationParameters = Type.Object({
 	reason: Type.Optional(Type.String({ minLength: 1, maxLength: 400 })),
 	futureAction: Type.Optional(Type.String({ minLength: 1, maxLength: 400 })),
 	retention: Type.Optional(StringEnum(["pin", "continuity", "archive"] as const)),
+	purpose: Type.Optional(Type.Literal("cleanup-resume")),
 	resolution: Type.Optional(Type.String({ minLength: 1, maxLength: 400 })),
 });
 
@@ -301,6 +303,8 @@ function policyDigest(): string {
 	let observationCap = resolveObservationCap(options.observationCap);
 	let overflowGuard = resolveOverflowGuard(options.overflow);
 	let pendingOverflowNotice: string | undefined;
+	const cleanup = new CleanupWarnings();
+	const warnedToolCalls = new Set<string>();
 	let freshReasoning: { digest: string; characters: number; epoch: number } | undefined;
 	const calibrator = new EstimateCalibrator({ initial: options.estimateFactor });
 	let oneToolPerTurn = editingMode === "clm" && options.oneToolPerTurn === true;
@@ -327,6 +331,7 @@ function policyDigest(): string {
 	let projectionReplaced = false;
 	/** Accepted mirror edit awaiting activation at the next verified context boundary. */
 	interface PendingDraft {
+		resolvedWarnings: string[];
 		generation: number;
 		baseRevision: number;
 		checkpoint: ProjectionCheckpoint;
@@ -750,10 +755,10 @@ function canonicalEntry(value: unknown): string {
 	return JSON.stringify(value);
 }
 
-function verifyCustomEntry(ctx: ExtensionContext, expected: unknown): void {
+function verifyCustomEntry(ctx: ExtensionContext, expected: unknown, customType = LIVE_CONTEXT_STATE): void {
 	const branch = ctx.sessionManager.getBranch() as Array<{ customType?: string; data?: unknown }>;
 	const last = branch.at(-1);
-	if (!last || last.customType !== LIVE_CONTEXT_STATE || canonicalEntry(last.data) !== canonicalEntry(expected)) {
+	if (!last || last.customType !== customType || canonicalEntry(last.data) !== canonicalEntry(expected)) {
 		throw new Error("Session append did not produce the expected live-context entry in memory.");
 	}
 	const manager = ctx.sessionManager as { isPersisted?: () => boolean; getSessionFile?: () => string };
@@ -768,7 +773,7 @@ function verifyCustomEntry(ctx: ExtensionContext, expected: unknown): void {
 			const lines = readFileSync(manager.getSessionFile(), "utf8").trim().split("\n").filter(Boolean);
 			const lastLine = lines.at(-1);
 			const parsed = lastLine ? JSON.parse(lastLine) : undefined;
-			if (!parsed || parsed.customType !== LIVE_CONTEXT_STATE || canonicalEntry(parsed.data) !== canonicalEntry(expected)) {
+			if (!parsed || parsed.customType !== customType || canonicalEntry(parsed.data) !== canonicalEntry(expected)) {
 				throw new Error("Session file did not acknowledge the appended live-context entry.");
 			}
 		} catch (error) {
@@ -860,7 +865,9 @@ function verifyCustomEntry(ctx: ExtensionContext, expected: unknown): void {
 		const anchorIndex = branch.findIndex((entry) => entry.id === anchor);
 		if (anchorIndex < 0 || branch.at(-1)?.id !== tip) return false;
 		for (let i = anchorIndex + 1; i < branch.length; i++) {
-			if (branch[i].type !== "message" || branch[i].parentId !== branch[i - 1].id) return false;
+			const entry = branch[i];
+			if (entry.parentId !== branch[i - 1].id) return false;
+			if (entry.type !== "message" && !(entry.type === "custom_message" && entry.customType === CLEANUP_REMINDER)) return false;
 		}
 		return true;
 	}
@@ -912,8 +919,9 @@ function verifyCustomEntry(ctx: ExtensionContext, expected: unknown): void {
 		// pipeline that will build the next request, not just after repair.
 		const resolved = resolveBudget(budgetPolicy, ctx.model?.contextWindow);
 		const limit = resolved ? overflowGuardLimit(resolved.budget, resolved.reserve, ctx.model?.contextWindow) : undefined;
-		const selectedProjection = selectContextVisibleMessages(projected.messages);
-		const visibleSuffix = selectContextVisibleMessages(projected.suffix);
+		const selectedProjection = cleanup.visible(selectContextVisibleMessages(projected.messages), draft.resolvedWarnings);
+		const suffixSet = new Set(projected.suffix);
+		const visibleSuffix = selectedProjection.filter(message => suffixSet.has(message));
 		const prefixEnd = Math.max(0, selectedProjection.length - visibleSuffix.length);
 		const repairedProjection = repairToolGroupsWithProvenance(
 			selectedProjection,
@@ -921,8 +929,10 @@ function verifyCustomEntry(ctx: ExtensionContext, expected: unknown): void {
 		);
 		const protectBefore = repairedProjection.provenance.filter((sourceIndex) => sourceIndex < prefixEnd).length;
 		let mirrorMessages = capObservations(repairedProjection.messages, observationCap);
+		cleanup.inheritRepresentations(repairedProjection.messages, mirrorMessages);
+		const resume = annotations.find(note => note.purpose === "cleanup-resume" && !note.resolvedAt);
+		const commitNotice = `Committed revision ${draft.generation} at the next context boundary.${draft.shape ? ` ${draft.shape}` : ""}${resume ? ` Resume: ${resume.futureAction}` : ""}`;
 		if (limit !== undefined && limit > 0) {
-			const commitNotice = `Committed revision ${draft.generation} at the next context boundary.${draft.shape ? ` ${draft.shape}` : ""}`;
 			const fixedTokens =
 				calibrator.apply(
 					estimateTextTokens(ctx.getSystemPrompt?.() ?? "") +
@@ -939,6 +949,7 @@ function verifyCustomEntry(ctx: ExtensionContext, expected: unknown): void {
 					saveDirectory: join(store.directory, "withheld"),
 					protectBefore,
 				});
+				cleanup.inheritRepresentations(mirrorMessages, guarded.messages);
 				mirrorMessages = guarded.messages;
 			}
 			const managedContinuity = continuityMessage(ctx, mirrorMessages);
@@ -950,10 +961,12 @@ function verifyCustomEntry(ctx: ExtensionContext, expected: unknown): void {
 				return "aborted";
 			}
 		}
-		const snapshot = renderContextDocument(mirrorMessages, {
+		const editable = mirrorMessages.filter(message => !reminder(message));
+		const snapshot = renderContextDocument(editable, {
+			blockIdFor: cleanup.blockId,
 			revision: draft.generation,
 			protectedIndexes: new Set<number>(),
-			lockedIndexes: lockedRepresentationIndexes(mirrorMessages),
+			lockedIndexes: lockedRepresentationIndexes(editable),
 			documentSeed: `${ctx.sessionManager.getSessionId()}:${draft.checkpoint.sourceDigest}`,
 		});
 		try {
@@ -970,6 +983,16 @@ function verifyCustomEntry(ctx: ExtensionContext, expected: unknown): void {
 			queueOutcomeNotice("Queued draft was discarded because its lease changed during publication.");
 			return "aborted";
 		}
+		if (draft.resolvedWarnings.length) {
+			try {
+				pi.appendEntry(CLEANUP_RESOLVED, draft.resolvedWarnings);
+				verifyCustomEntry(ctx, draft.resolvedWarnings, CLEANUP_RESOLVED);
+			} catch (error) {
+				quarantineDurableFailure(error, ctx);
+				return "aborted";
+			}
+			for (const ref of draft.resolvedWarnings) cleanup.resolved.add(ref);
+		}
 		pendingDraft = undefined;
 		runtimeActive = {
 			revision: draft.generation,
@@ -983,7 +1006,7 @@ function verifyCustomEntry(ctx: ExtensionContext, expected: unknown): void {
 		};
 		awaitObservationForRevision = draft.generation;
 		lastBudgetReading = undefined;
-		queueOutcomeNotice(`Committed revision ${draft.generation} at the next context boundary.${draft.shape ? ` ${draft.shape}` : ""}`);
+		queueOutcomeNotice(commitNotice);
 		return "committed";
 	}
 
@@ -1040,7 +1063,8 @@ function verifyCustomEntry(ctx: ExtensionContext, expected: unknown): void {
 		queueOutcomeNotice(message);
 		ctx.ui.notify(`pi-clm: ${message}`, "error");
 		const ledger = ledgerMessages(ctx);
-		const mirrorMessages = ledger ? selectContextVisibleMessages(ledger) : [];
+		const visible = ledger ? cleanup.withoutResolved(selectContextVisibleMessages(ledger)) : [];
+		const mirrorMessages = visible.filter(message => !reminder(message));
 		if (store) {
 			try {
 				const snapshot = renderContextDocument(mirrorMessages, {
@@ -1054,7 +1078,7 @@ function verifyCustomEntry(ctx: ExtensionContext, expected: unknown): void {
 				queueOutcomeNotice(`Mirror refresh failed: ${error instanceof Error ? error.message : String(error)}`);
 			}
 		}
-		const safe = [...mirrorMessages, {
+		const safe = [...visible, {
 			role: "custom",
 			customType: NOTICE_TYPE,
 			content: message,
@@ -1109,6 +1133,14 @@ function verifyCustomEntry(ctx: ExtensionContext, expected: unknown): void {
 			)
 			.sort((left, right) => left.revision - right.revision);
 		annotations = reconstructLiveContextAnnotations(branch);
+		warnedToolCalls.clear();
+		freshReasoning = undefined;
+		cleanup.resolved.clear();
+		for (const entry of branch) {
+			if (entry.type === "custom" && entry.customType === CLEANUP_RESOLVED && Array.isArray(entry.data)) {
+				for (const ref of entry.data) if (typeof ref === "string") cleanup.resolved.add(ref);
+			}
+		}
 		restoreSettings(branch);
 		turnBaseline = undefined;
 		pendingDraft = undefined;
@@ -1414,6 +1446,14 @@ function verifyCustomEntry(ctx: ExtensionContext, expected: unknown): void {
 			const futureAction = requiredToolText(params.futureAction, "futureAction");
 			const retention = params.retention as LiveContextRetention | undefined;
 			if (!retention) throw new Error("retention is required.");
+			if (params.purpose === "cleanup-resume") {
+				if (retention !== "continuity") throw new Error("A cleanup-resume note uses continuity retention.");
+				const existing = annotations.find(note => note.purpose === params.purpose && !note.resolvedAt);
+				if (existing) return {
+					content: [{ type: "text", text: `Reuse cleanup resume note ${existing.id}: ${existing.futureAction}` }],
+					details: { annotation: existing },
+				};
+			}
 
 			let sourceEntry = findEntryById(branch, sourceInput);
 			let sourceMessage = messageFromSessionEntry(sourceEntry);
@@ -1450,7 +1490,7 @@ function verifyCustomEntry(ctx: ExtensionContext, expected: unknown): void {
 				title,
 				reason,
 				futureAction,
-				retention,
+				retention, purpose: params.purpose,
 			});
 			replaceAnnotation(annotation);
 			return {
@@ -1624,14 +1664,16 @@ function verifyCustomEntry(ctx: ExtensionContext, expected: unknown): void {
 	function contextSnapshot(ctx: ExtensionContext): CurrentContextView & { rawMessages: LiveContextMessage[] } {
 		const captured = currentContextView;
 		if (captured?.rawMessages) return { ...captured, rawMessages: captured.rawMessages };
-		const sessionRawMessages = ledgerMessages(ctx) ?? contextHookMessages(asLiveMessages(
+		const entries = branchEntries(ctx);
+		const sessionRawMessages = entries?.length ? entries.flatMap(entry => entry.messages) : contextHookMessages(asLiveMessages(
 			buildSessionContext(ctx.sessionManager.getEntries(), ctx.sessionManager.getLeafId()).messages,
 		));
+		if (entries && editingMode === "clm") cleanup.bind(sessionRawMessages, entries);
 		const sessionProjection = state.enabled ? applyProjection(sessionRawMessages, activeCheckpoint()) : undefined;
 		const visibleRaw = selectContextVisibleMessages(sessionRawMessages);
-		const effective = selectContextVisibleMessages(
+		const effective = cleanup.visible(selectContextVisibleMessages(
 			sessionProjection?.valid ? sessionProjection.messages : sessionRawMessages,
-		);
+		));
 		const suffix = sessionProjection?.valid
 			? selectContextVisibleMessages(sessionProjection.suffix)
 			: [];
@@ -1886,14 +1928,16 @@ function verifyCustomEntry(ctx: ExtensionContext, expected: unknown): void {
 			pendingDraft = undefined;
 			runtimeActive = undefined;
 			continuitySize.observe(0);
-			return;
+			const visible = cleanup.withoutResolved(rawMessages);
+			return visible.length === rawMessages.length ? undefined : { messages: asAgentMessages(visible) };
 		}
 		if (!store) {
 			turnBaseline = undefined;
 			pendingDraft = undefined;
 			runtimeActive = undefined;
 			const managedContinuity = continuityMessage(ctx, rawMessages);
-			const output = managedContinuity ? [...rawMessages, managedContinuity] : [...rawMessages];
+			const output = cleanup.withoutResolved(rawMessages);
+			if (managedContinuity) output.push(managedContinuity);
 			const sizeNotice = continuitySizeNotice(managedContinuity);
 			if (sizeNotice) {
 				output.push({
@@ -1904,7 +1948,7 @@ function verifyCustomEntry(ctx: ExtensionContext, expected: unknown): void {
 					timestamp: Date.now(),
 				});
 			}
-			return output.length === rawMessages.length ? undefined : { messages: asAgentMessages(output) };
+			return { messages: asAgentMessages(output) };
 		}
 
 		if (!rawLedgerMatches(ctx, rawMessages)) {
@@ -1919,6 +1963,9 @@ function verifyCustomEntry(ctx: ExtensionContext, expected: unknown): void {
 			return await failClosedContext(ctx, message);
 		}
 
+		// Activate any accepted draft at this verified context boundary before rendering.
+		if (editingMode === "clm") cleanup.bind(rawMessages, branchEntries(ctx) ?? []);
+		const commitResult = await commitPendingDraft(ctx, rawMessages);
 		if (quarantined !== undefined) {
 			pendingDraft = undefined;
 			runtimeActive = undefined;
@@ -1929,7 +1976,7 @@ function verifyCustomEntry(ctx: ExtensionContext, expected: unknown): void {
 			queueOutcomeNotice(message);
 			ctx.ui.notify(`pi-clm: ${message}`, "error");
 			const ledger = ledgerMessages(ctx);
-			const safe = ledger ? selectContextVisibleMessages(ledger) : [];
+			const safe = ledger ? cleanup.withoutResolved(selectContextVisibleMessages(ledger)) : [];
 			safe.push({
 				role: "custom",
 				customType: NOTICE_TYPE,
@@ -1940,8 +1987,6 @@ function verifyCustomEntry(ctx: ExtensionContext, expected: unknown): void {
 			return { messages: asAgentMessages(safe) };
 		}
 
-		// Activate any accepted draft at this verified context boundary before rendering.
-		const commitResult = await commitPendingDraft(ctx, rawMessages);
 		// The await is a lease boundary. If tree navigation or store replacement changed the
 		// verified ledger, do not continue with the pre-await raw event messages.
 		if (!rawLedgerMatches(ctx, rawMessages)) {
@@ -2075,7 +2120,7 @@ function verifyCustomEntry(ctx: ExtensionContext, expected: unknown): void {
 			pendingDraft = undefined;
 			if (!persistDurable(resetProjectionState(state, projection.reason), ctx)) {
 				const ledger = ledgerMessages(ctx);
-				const safe = ledger ? selectContextVisibleMessages(ledger) : [];
+				const safe = ledger ? cleanup.withoutResolved(selectContextVisibleMessages(ledger)) : [];
 				safe.push({
 					role: "custom",
 					customType: NOTICE_TYPE,
@@ -2116,8 +2161,9 @@ function verifyCustomEntry(ctx: ExtensionContext, expected: unknown): void {
 		renderLeafId = ctx.sessionManager.getLeafId() ?? null;
 
 		const visibleRawMessages = selectContextVisibleMessages(rawMessages);
-		const suffixVisible = selectContextVisibleMessages(suffixMessages);
-		const selectedEffective = selectContextVisibleMessages(effectiveMessages);
+		const selectedEffective = cleanup.visible(selectContextVisibleMessages(effectiveMessages));
+		const suffixSet = new Set(suffixMessages);
+		const suffixVisible = selectedEffective.filter(message => suffixSet.has(message));
 		const prefixEnd = Math.max(0, selectedEffective.length - suffixVisible.length);
 		const repairedEffective = repairToolGroupsWithProvenance(
 			selectedEffective,
@@ -2127,7 +2173,10 @@ function verifyCustomEntry(ctx: ExtensionContext, expected: unknown): void {
 		const protectBefore = activeCheckpoint()
 			? repairedEffective.provenance.filter((sourceIndex) => sourceIndex < prefixEnd).length
 			: 0;
-		if (editingMode === "clm") effectiveMessages = capObservations(effectiveMessages, observationCap);
+		if (editingMode === "clm") {
+			effectiveMessages = capObservations(effectiveMessages, observationCap);
+			cleanup.inheritRepresentations(repairedEffective.messages, effectiveMessages);
+		}
 		pendingOverflowNotice = undefined;
 		// Learn from the provider's count of the previous request before estimating this one.
 		if (editingMode === "clm") calibrator.observe(lastProviderReportedTokens(rawMessages));
@@ -2149,6 +2198,7 @@ function verifyCustomEntry(ctx: ExtensionContext, expected: unknown): void {
 					protectBefore,
 				});
 				if (guarded.withheld.length > 0) {
+					cleanup.inheritRepresentations(effectiveMessages, guarded.messages);
 					effectiveMessages = guarded.messages;
 					pendingOverflowNotice = overflowNoticeText(guarded, limit);
 				}
@@ -2180,13 +2230,15 @@ function verifyCustomEntry(ctx: ExtensionContext, expected: unknown): void {
 		// Extension-managed continuity is appended after the editable projection so
 		// mirror compression cannot silently remove an active obligation or exact pin.
 		const draftForRender = pendingDraft;
-		const mirrorMessages = draftForRender && draftForRender.baseRevision === activeRevision()
+		const withReminders = draftForRender && draftForRender.baseRevision === activeRevision()
 			? (() => {
 				const draftProjection = applyProjection(rawMessages, draftForRender.checkpoint);
-				return draftProjection.valid ? draftProjection.messages : draftForRender.checkpoint.projectedMessages;
+				return cleanup.visible(draftProjection.valid ? draftProjection.messages : draftForRender.checkpoint.projectedMessages, draftForRender.resolvedWarnings);
 			})()
 			: effectiveMessages;
+		const mirrorMessages = withReminders.filter(message => !reminder(message));
 		const snapshot = renderContextDocument(mirrorMessages, {
+			blockIdFor: cleanup.blockId,
 			revision: draftForRender?.generation ?? activeRevision(),
 			...(editingMode === "clm"
 				? {
@@ -2208,6 +2260,7 @@ function verifyCustomEntry(ctx: ExtensionContext, expected: unknown): void {
 				pendingDraft.storeGeneration = renderStore!.currentGeneration();
 			}
 			turnBaseline = {
+				withReminders,
 				rawMessages: [...rawMessages],
 				effectiveMessages: [...mirrorMessages],
 				snapshot,
@@ -2363,7 +2416,8 @@ function verifyCustomEntry(ctx: ExtensionContext, expected: unknown): void {
 		const characters = textParts.reduce((sum, part) => sum + part.text.length, 0);
 		const notices: string[] = [];
 		if (warnAt !== undefined && characters > warnAt) {
-			notices.push(`[pi-clm] Large tool result (${characters.toLocaleString("en-US")} characters). Use the full output as long as the investigation needs it. Once you have the evidence you need, shorten this result in place while it is recent. Keep the source, finding, and any exact details you will use again.`);
+			warnedToolCalls.add(event.toolCallId);
+			notices.push(`[pi-clm] Large tool result (${characters.toLocaleString("en-US")} characters). ${TOOL_TIDY_GUIDANCE}`);
 		}
 		const resolved = sizeTrailer && resolveBudget(budgetPolicy, ctx.model?.contextWindow);
 		if (resolved) {
@@ -2383,6 +2437,24 @@ function verifyCustomEntry(ctx: ExtensionContext, expected: unknown): void {
 		return { content };
 	});
 
+	function reasoningCharacters(message: Extract<AgentMessage, { role: "assistant" }>): number {
+		if (!settings.reasoningWarning || message.stopReason !== "stop" || !Array.isArray(message.content) ||
+			message.content.some(part => part.type === "toolCall") ||
+			("tool_calls" in message && Array.isArray(message.tool_calls) && message.tool_calls.length)) return 0;
+		const characters = message.content.reduce((sum, part) => sum + (part.type === "thinking" && !part.redacted ? part.thinking.length : 0), 0);
+		return characters > settings.reasoningWarning ? characters : 0;
+	}
+
+	// A private field on the finalized session message records eligibility without changing its provider content.
+	pi.on("message_end", ({ message }) => {
+		if (editingMode !== "clm" || !state.enabled) return;
+		if ((message.role === "toolResult" && warnedToolCalls.delete(message.toolCallId)) ||
+			(message.role === "assistant" && reasoningCharacters(message))) {
+			const warned = { ...message, clmCleanupWarning: true };
+			return { message: warned };
+		}
+	});
+
 	pi.on("turn_end", async (event, ctx) => {
 		verificationContext = ctx;
 		if (!state.enabled || !store) return;
@@ -2390,14 +2462,15 @@ function verifyCustomEntry(ctx: ExtensionContext, expected: unknown): void {
 		if (!turnBaseline) return;
 		freshReasoning = undefined;
 		const message = event.message;
-		if (editingMode === "clm" && settings.reasoningWarning > 0 && message?.role === "assistant" &&
-			message.stopReason === "stop" && Array.isArray(message.content) &&
-			!message.content.some((part) => part.type === "toolCall") &&
-			!("tool_calls" in message && Array.isArray(message.tool_calls) && message.tool_calls.length)) {
-			const characters = message.content.reduce((sum, part) =>
-				sum + (part.type === "thinking" && !part.redacted ? part.thinking.length : 0), 0);
-			if (characters > settings.reasoningWarning) {
-				freshReasoning = { digest: digestMessages(asLiveMessages([message])), characters, epoch: lifecycleEpoch };
+		if (message?.role === "assistant" && editingMode === "clm") {
+			const characters = reasoningCharacters(message);
+			if (characters) freshReasoning = { digest: digestMessages(asLiveMessages([message])), characters, epoch: lifecycleEpoch };
+			if (currentContextView && message.stopReason !== "error" && message.stopReason !== "aborted") {
+				const turn = ctx.sessionManager.getBranch().filter(entry => entry.type === "message" &&
+					entry.message.role === "assistant" && entry.message.stopReason !== "aborted" && entry.message.stopReason !== "error").length;
+				for (const notice of cleanup.due(currentContextView.effectiveMessages, turn)) {
+					pi.sendMessage(notice, { triggerTurn: false });
+				}
 			}
 		}
 		const baseline = turnBaseline;
@@ -2459,21 +2532,26 @@ function verifyCustomEntry(ctx: ExtensionContext, expected: unknown): void {
 			? [...baseline.rawMessages, ...editTurnRaw]
 			: baseline.rawMessages;
 		let checkpoint;
+		let resolvedWarnings: string[] = [];
 		try {
+			const planned = editingMode === "clm" && result.editTrace
+				? cleanup.project(baseline.withReminders ?? baseline.snapshot.messages, result.messages, result.editTrace)
+				: undefined;
+			resolvedWarnings = [...new Set([...(pendingDraft?.resolvedWarnings ?? []), ...(planned?.resolved ?? [])])];
 			checkpoint = createProjectionCheckpoint({
 				revision,
 				sourceMessages: anchoredSource,
 				sourceEntries: coveredSourceEntries(ctx, baseline.rawMessages),
-				projectedMessages: result.messages,
+				projectedMessages: planned?.messages ?? result.messages,
 				beforeEstimate: beforeTokens,
 				afterEstimate: afterTokens,
 				estimateUnit: "tokens",
 				createdAt: at,
-				editTrace: result.editTrace,
+				editTrace: planned?.trace ?? result.editTrace,
 			});
 		} catch (error) {
 			const message = error instanceof Error ? error.message : String(error);
-			const rejectionMessage = `Projection is not serializable: ${message}`;
+			const rejectionMessage = `Could not stage the context edit: ${message}`;
 			recordRejection(rejectionMessage, beforeTokens, afterTokens, at);
 			updateStatus(ctx);
 			return;
@@ -2483,6 +2561,7 @@ function verifyCustomEntry(ctx: ExtensionContext, expected: unknown): void {
 		if (editingMode === "clm") {
 			const replacedQueued = pendingDraft?.queued === true;
 			pendingDraft = {
+				resolvedWarnings,
 				generation: revision,
 				baseRevision: activeRevision(),
 				checkpoint,

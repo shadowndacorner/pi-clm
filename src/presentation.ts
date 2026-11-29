@@ -1,3 +1,4 @@
+import { CLEANUP_RESUME_GUIDANCE } from "./cleanup.ts";
 import type { ContextEditTrace } from "./types.ts";
 import type { LiveContextState } from "./state.ts";
 
@@ -139,6 +140,8 @@ One spent result or reasoning block is enough for a tidy. Batch disjoint block e
 write, never one synthetic summary of the conversation. Trim tool-result bodies and tool-call-free
 assistant bodies: editing the body of an assistant turn that made tool calls drops those calls,
 and group repair then drops their results with them.
+
+${CLEANUP_RESUME_GUIDANCE}
 
 Before writing, run this self-test. (1) Which exact block ids am I changing, and what observed
 fact makes what I remove spent, superseded, duplicated, or recoverable from a file? If unsure,

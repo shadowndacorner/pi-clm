@@ -40,6 +40,13 @@ CLM appends a size estimate when a tool result arrives and warns when the result
 10,000 text characters. The model can extract the useful evidence and tidy that result
 while it is recent. CLM calibrates its estimates against provider usage on later requests.
 
+Once the model has had a turn to use a warned tool result or completed reasoning block,
+CLM appends a reminder with its mirror block ID. Every four completed turns it repeats
+all outstanding reminders. Each reminder stays in its original position until a successful
+commit edits or removes its block. A failed commit leaves the reminders available for retry.
+The model saves its next work action in a continuity note before editing. The commit
+confirmation repeats that action so the model can resume its task and resolve the note.
+
 The overflow guard is opt-in. When enabled, it can replace the oldest eligible tool
 results with notes pointing to saved files as the request approaches its limit.
 

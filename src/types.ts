@@ -32,6 +32,8 @@ export interface ContextDocumentSnapshot {
 
 /** What the context hook rendered for one turn; consumed once by turn_end. */
 export interface TurnBaseline {
+	/** Candidate conversation before managed reminders were hidden from the mirror. */
+	withReminders?: LiveContextMessage[];
 	rawMessages: LiveContextMessage[];
 	effectiveMessages: LiveContextMessage[];
 	snapshot: ContextDocumentSnapshot;

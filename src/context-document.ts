@@ -169,6 +169,7 @@ function escapeRegExp(value: string): string {
 }
 
 export interface RenderContextDocumentOptions {
+	blockIdFor?: (source: LiveContextMessage) => string | undefined;
 	revision?: number;
 	protectedIndexes?: Set<number>;
 	/** CLM-owned capped/withheld bodies: header stays editable=false, but the body is locked. */
@@ -193,7 +194,7 @@ export function renderContextDocument(
 	const stable = options.documentSeed !== undefined;
 	const currentDocumentId = documentId(stable ? `seed:${options.documentSeed}` : baselineDigest, revision);
 	const blocks: DocumentBlock[] = messages.map((source, index) => {
-		const id = blockId(source, index);
+		const id = options.blockIdFor?.(source) ?? blockId(source, index);
 		const authoredRole = (source.details as { contextRole?: unknown } | undefined)?.contextRole;
 		const role = source.role === "custom" && source.customType === "live-context-projection" &&
 			typeof authoredRole === "string" && /^[A-Za-z][A-Za-z0-9_-]*$/.test(authoredRole)

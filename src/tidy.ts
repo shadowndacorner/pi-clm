@@ -10,11 +10,14 @@
  * `{{budget}}` and `{{instructions}}`; unknown placeholders are left as written.
  */
 
+import { CLEANUP_RESUME_GUIDANCE } from "./cleanup.ts";
 import { readFileSync } from "node:fs";
 
 import { formatTokens } from "./settings.ts";
 
 export const DEFAULT_TIDY_PROMPT = `Free room in your live context by trimming it where it sits.
+
+${CLEANUP_RESUME_GUIDANCE}
 
 Your next request is about {{current}} tokens{{budget}}. Your context is mirrored at \`{{mirror}}\`; edit that file, following the Editable context protocol, to remove what you no longer need.
 
