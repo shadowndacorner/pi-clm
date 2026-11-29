@@ -226,6 +226,7 @@ export interface LiveContextExtensionOptions {
 	budget?: Partial<BudgetPolicyConfig>;
 	/** CLM-mode cap on each tool result in the effective context. Warns by default; a numeric cap opts into truncation. */
 	observationCap?: Partial<ObservationCapPolicy>;
+	reasoningWarning?: number;
 	/** CLM-mode steering document appended to the system prompt; strategy lives here, not in the harness. */
 	steeringPath?: string | null;
 	/** CLM-mode overflow guard: withhold the oldest tool results when the estimated request exceeds the limit. */
@@ -300,6 +301,7 @@ function policyDigest(): string {
 	let observationCap = resolveObservationCap(options.observationCap);
 	let overflowGuard = resolveOverflowGuard(options.overflow);
 	let pendingOverflowNotice: string | undefined;
+	let freshReasoning: { digest: string; characters: number; epoch: number } | undefined;
 	const calibrator = new EstimateCalibrator({ initial: options.estimateFactor });
 	let oneToolPerTurn = editingMode === "clm" && options.oneToolPerTurn === true;
 	let sizeTrailer = editingMode === "clm" && (options.sizeTrailer ?? true);
@@ -2219,11 +2221,21 @@ function verifyCustomEntry(ctx: ExtensionContext, expected: unknown): void {
 		if (!pendingNotice && outcomeNotice && stickyNoticeRepeats > 0) stickyNoticeRepeats -= 1;
 		const sizeNotice = continuitySizeNotice(managedContinuity);
 		const overflowNotice = pendingOverflowNotice;
+		let reasoningNotice: string | undefined;
+		if (freshReasoning && freshReasoning.epoch === lifecycleEpoch && settings.reasoningWarning > 0 &&
+			freshReasoning.characters > settings.reasoningWarning && turnBaseline?.snapshot === snapshot && !pendingDraft) {
+			const block = snapshot.blocks.slice().reverse().find((candidate) => candidate.role === "assistant");
+			if (block && digestMessages([block.source]) === freshReasoning.digest) {
+				reasoningNotice = `[pi-clm] Long reasoning in block ${block.id} (${freshReasoning.characters.toLocaleString("en-US")} characters). Once you can continue from the conclusion alone, shorten this block in place. Keep the conclusion, supporting evidence, open questions, and any answer you still need.`;
+			}
+		}
+		freshReasoning = undefined;
 		const notices = [
 			outcomeNotice,
+			reasoningNotice,
 			overflowNotice,
 			editingMode === "clm"
-				? budgetNotice(ctx, rawMessages, modelEffectiveMessages, [outcomeNotice, overflowNotice, sizeNotice].filter((n): n is string => Boolean(n)))
+				? budgetNotice(ctx, rawMessages, modelEffectiveMessages, [outcomeNotice, reasoningNotice, overflowNotice, sizeNotice].filter((n): n is string => Boolean(n)))
 				: pressureNotice(ctx),
 			sizeNotice,
 		]
@@ -2336,7 +2348,7 @@ function verifyCustomEntry(ctx: ExtensionContext, expected: unknown): void {
 		const characters = textParts.reduce((sum, part) => sum + part.text.length, 0);
 		const notices: string[] = [];
 		if (warnAt !== undefined && characters > warnAt) {
-			notices.push(`[pi-clm] Large tool result (${characters.toLocaleString("en-US")} characters). Once you have the evidence you need, consider tidying this result now while the cached prefix before it is still reusable.`);
+			notices.push(`[pi-clm] Large tool result (${characters.toLocaleString("en-US")} characters). Use the full output as long as the investigation needs it. Once you have the evidence you need, shorten this result in place while it is recent. Keep the source, finding, and any exact details you will use again.`);
 		}
 		const resolved = sizeTrailer && resolveBudget(budgetPolicy, ctx.model?.contextWindow);
 		if (resolved) {
@@ -2361,6 +2373,18 @@ function verifyCustomEntry(ctx: ExtensionContext, expected: unknown): void {
 		if (!state.enabled || !store) return;
 		captureObservedUsage(ctx);
 		if (!turnBaseline) return;
+		freshReasoning = undefined;
+		const message = event.message;
+		if (editingMode === "clm" && settings.reasoningWarning > 0 && message?.role === "assistant" &&
+			message.stopReason === "stop" && Array.isArray(message.content) &&
+			!message.content.some((part) => part.type === "toolCall") &&
+			!("tool_calls" in message && Array.isArray(message.tool_calls) && message.tool_calls.length)) {
+			const characters = message.content.reduce((sum, part) =>
+				sum + (part.type === "thinking" && !part.redacted ? part.thinking.length : 0), 0);
+			if (characters > settings.reasoningWarning) {
+				freshReasoning = { digest: digestMessages(asLiveMessages([message])), characters, epoch: lifecycleEpoch };
+			}
+		}
 		const baseline = turnBaseline;
 		const activeStore = store;
 		const epoch = lifecycleEpoch;

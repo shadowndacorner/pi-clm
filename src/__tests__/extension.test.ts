@@ -1222,7 +1222,7 @@ describe("pi-clm entry point", () => {
 			const oversized = { ...event, content: [...event.content, { type: "text", text: "!" }] };
 			const { content } = (await emit(harness, "tool_result", oversized))[0];
 			assert.deepEqual(content[0], event.content[0]);
-			assert.match(content[1].text, /^!\n.*10,001 characters.*tidying this result now/);
+			assert.match(content[1].text, /^!\n.*10,001 characters.*shorten this result in place/);
 			raw.push({ role: "assistant", content: [{ type: "toolCall", id: "large", name: "read", arguments: {} }], timestamp: 4 } as LiveContextMessage,
 				{ role: "toolResult", toolCallId: "large", toolName: "read", content, timestamp: 5 } as LiveContextMessage);
 			const first = (await emit(harness, "context", { messages: raw }))[0].messages;
@@ -1233,6 +1233,35 @@ describe("pi-clm entry point", () => {
 			assert.match((await emit(harness, "tool_result", oversized))[0].content[1].text, /Large tool result/);
 			await harness.commands.get("clm").handler("config cap off", harness.ctx);
 			assert.equal((await emit(harness, "tool_result", oversized))[0], undefined);
+		} finally { await emit(harness, "session_shutdown", {}); }
+	});
+
+	test("reasoning warnings are independent, fresh, and limited to editable thinking", async () => {
+		const harness = createHarness();
+		clmExtension(harness.pi);
+		await emit(harness, "session_start", {});
+		try {
+			const config = harness.commands.get("clm");
+			await config.handler("config cap off", harness.ctx);
+			await config.handler("config reasoning-warning 200", harness.ctx);
+			const raw = rawConversation();
+			await emit(harness, "context", { messages: raw });
+			const turn = async (content: unknown[]) => {
+				const message = { role: "assistant", stopReason: "stop", content, timestamp: raw.length } as LiveContextMessage;
+				await emit(harness, "turn_end", { message });
+				raw.push(message);
+				const [next] = await emit(harness, "context", { messages: raw });
+				return JSON.stringify(next.messages);
+			};
+			const thinking = (length: number) => ({ type: "thinking", thinking: "x".repeat(length) });
+			assert.doesNotMatch(await turn([thinking(200)]), /Long reasoning in block/);
+			assert.match(await turn([thinking(201)]), /Long reasoning in block.*201 characters/);
+			assert.doesNotMatch(JSON.stringify(await emit(harness, "context", { messages: raw })), /Long reasoning in block/);
+			assert.doesNotMatch(await turn([thinking(201), { type: "toolCall", id: "c1", name: "read", arguments: {} }]), /Long reasoning in block/);
+			assert.doesNotMatch(await turn([{ ...thinking(201), redacted: true }]), /Long reasoning in block/);
+			await config.handler("config reasoning-warning off", harness.ctx);
+			await emit(harness, "context", { messages: raw });
+			assert.doesNotMatch(await turn([thinking(201)]), /Long reasoning in block/);
 		} finally { await emit(harness, "session_shutdown", {}); }
 	});
 

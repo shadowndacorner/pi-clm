@@ -21,6 +21,7 @@ Values keep their case (paths), names do not.
 | `guard`          | overflow guard: above budget − reserve, withhold the oldest tool results                                          | `on`, `off`                                   | off          |
 | `compaction`     | Pi's automatic compaction: `auto` pauses it while the guard enforces the budget, `off` always, `on` leaves Pi alone | `auto`, `off`, `on`                          | off          |
 | `cap`            | warn on a fresh oversized result or truncate to a numeric cap                                                                 | `warn`, `warn:20k`, `10k`, `10k:0.5`, `off` | `warn:10k`       |
+| `reasoning-warning` | warn on visible thinking in a completed assistant turn without tool calls (text characters) | `5k`, `10000`, `off` | `10k` |
 | `steering`       | markdown file with your context-management strategy, appended to the system prompt                                | `house` (the bundled `steering/house-brief.md`), a path, `none` | house |
 | `one-tool`       | paper-harness parity: block every tool call after the first in a turn                                             | `on`, `off`                                   | off          |
 | `trailer`        | append `[context: ~N of B tokens]` to every tool result                                     | `on`, `off`                                   | on          |
@@ -41,6 +42,7 @@ saying which variable is wrong.
 | `PI_CLM_OVERFLOW`           | `withhold` or `off`                                                              | `guard`         |
 | `PI_CLM_NATIVE_COMPACTION`  | `auto`, `off` or `on`                                                            | `compaction`    |
 | `PI_CLM_OBSERVATION_CAP`    | `warn`, `warn:20000`, a numeric truncation cap such as `10000`, or `10000:0.5` with the head fraction; `off` or `0` | `cap`  |
+| `PI_CLM_REASONING_WARNING` | a character threshold such as `10000`, or `off` | `reasoning-warning` |
 | `PI_CLM_STEERING`           | a path to a markdown file (for the bundled brief, its path: `<package>/steering/house-brief.md`); `none` or `off` | `steering` |
 | `PI_CLM_ONE_TOOL_PER_TURN`  | `1`, `true`, `on` or `yes`; anything else is off                                 | `one-tool`      |
 | `PI_CLM_SIZE_TRAILER`       | `1`, `true`, `on` or `yes`; anything else is off                                 | `trailer`       |

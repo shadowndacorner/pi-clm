@@ -1,5 +1,6 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { budgetPolicyFromEnv, estimateFactorFromEnv } from "./src/budget.ts";
+import { parseReasoningWarning } from "./src/settings.ts";
 import { tidyPromptFromEnv } from "./src/tidy.ts";
 import liveContextExtension from "./src/index.ts";
 import { observationCapFromEnv } from "./src/observation.ts";
@@ -13,6 +14,7 @@ import { steeringPathFromEnv } from "./src/steering.ts";
  * `/clm config <setting> <value>` override them per session, saved as a session entry):
  * - PI_CLM_BUDGET / PI_CLM_RESERVE / PI_CLM_REMIND_AT — token budget and reminder tiers
  *   (defaults: model window, 2048, 0.5,0.75,0.9).
+ * - PI_CLM_REASONING_WARNING — text characters of thinking before a cleanup suggestion (default 10000; off disables).
  * - PI_CLM_OBSERVATION_CAP — warn on fresh oversized results (default warn:10000); numeric caps truncate.
  * - PI_CLM_STEERING — path to a markdown steering document appended to the system prompt
  *   (bundled house brief by default; "none" disables).
@@ -46,6 +48,7 @@ export default function clmExtension(pi: ExtensionAPI): void {
 		editingMode: "clm",
 		budget: budgetPolicyFromEnv(),
 		observationCap: observationCapFromEnv(),
+		reasoningWarning: process.env.PI_CLM_REASONING_WARNING?.trim() ? parseReasoningWarning(process.env.PI_CLM_REASONING_WARNING) : undefined,
 		steeringPath: steeringPathFromEnv(),
 		overflow: overflowGuardFromEnv(),
 		nativeCompaction: nativeCompactionFromEnv(),

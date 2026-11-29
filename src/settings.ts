@@ -28,6 +28,7 @@ export interface ClmSettings {
 	/** Characters kept per tool result; undefined disables the cap. */
 	cap?: number | { warn: number };
 	capHead: number;
+	reasoningWarning: number;
 	/** Steering document path; undefined is protocol only. */
 	steering?: string;
 	oneTool: boolean;
@@ -51,6 +52,7 @@ export function defaultClmSettings(input: {
 	overflow?: { mode?: "withhold" | "off" };
 	nativeCompaction?: "auto" | "off" | "on";
 	observationCap?: Partial<ObservationCapPolicy>;
+	reasoningWarning?: number;
 	steeringPath?: string | null;
 	oneToolPerTurn?: boolean;
 	sizeTrailer?: boolean;
@@ -65,6 +67,7 @@ export function defaultClmSettings(input: {
 		compaction: input.nativeCompaction ?? "off",
 		cap: cap.mode === "warn" ? { warn: cap.maxCharacters ?? DEFAULT_WARNING_CHARACTERS } : cap.maxCharacters,
 		capHead: cap.headFraction,
+		reasoningWarning: input.reasoningWarning ?? 10_000,
 		steering: input.steeringPath === undefined ? BUNDLED_STEERING : input.steeringPath ?? undefined,
 		oneTool: input.oneToolPerTurn === true,
 		trailer: input.sizeTrailer ?? true,
@@ -98,6 +101,7 @@ const VALID_OVERRIDE: Record<keyof ClmSettings, (value: unknown) => boolean> = {
 	compaction: (value) => value === "auto" || value === "off" || value === "on",
 	cap: (value) => value === null || (isNumber(value) && value >= 200) ||
 		(typeof value === "object" && "warn" in value && isNumber(value.warn) && value.warn >= 200),
+	reasoningWarning: (value) => isNumber(value) && Number.isSafeInteger(value) && (value === 0 || value >= 200),
 	capHead: (value) => isNumber(value) && value > 0 && value <= 1,
 	steering: isPath,
 	oneTool: (value) => typeof value === "boolean",
@@ -133,6 +137,14 @@ export function parseTokenCount(text: string): number {
 	if (!match) throw new Error(`expected a number of tokens like 200k, got "${text}"`);
 	const value = Number(match[1]) * (match[2] === "m" ? 1_000_000 : match[2] === "k" ? 1_000 : 1);
 	return Math.round(value);
+}
+
+export function parseReasoningWarning(text: string): number {
+	const value = text.trim().toLowerCase();
+	if (value === "off" || value === "0") return 0;
+	const count = parseTokenCount(value);
+	if (!Number.isSafeInteger(count) || count < 200) throw new Error("reasoning warning must be at least 200 characters or off");
+	return count;
 }
 
 function parseOnOff(text: string, name: string): boolean {
@@ -257,6 +269,14 @@ export const CLM_SETTINGS: readonly ClmSettingDescriptor[] = [
 		},
 	},
 	{
+		key: "reasoningWarning",
+		label: "Reasoning warning",
+		description: "Suggest tidying a completed assistant turn when its thinking exceeds this many characters. Env: PI_CLM_REASONING_WARNING.",
+		choices: ["off", "5k", "10k", "20k", "50k"],
+		format: (settings) => settings.reasoningWarning ? formatTokens(settings.reasoningWarning) : "off",
+		parse: (text) => ({ reasoningWarning: parseReasoningWarning(text) }),
+	},
+	{
 		key: "steering",
 		label: "Steering",
 		description: "Markdown guidance appended to the system prompt (changing it re-reads the whole prompt once). \"house\" is the bundled brief; any path works. Env: PI_CLM_STEERING.",
@@ -311,6 +331,7 @@ const ALIASES: Record<string, ClmSettingKey> = {
 	compaction: "compaction",
 	cap: "cap",
 	observation: "cap",
+	"reasoning-warning": "reasoningWarning",
 	steering: "steering",
 	"one-tool": "oneTool",
 	onetool: "oneTool",
@@ -321,7 +342,7 @@ const ALIASES: Record<string, ClmSettingKey> = {
 
 /** Keys users type in `/clm config <key> <value>`. */
 export const CLM_SETTING_COMMAND_KEYS = [
-	"budget", "reserve", "reminders", "guard", "compaction", "cap", "steering", "one-tool", "trailer", "tidy-prompt",
+	"budget", "reserve", "reminders", "guard", "compaction", "cap", "reasoning-warning", "steering", "one-tool", "trailer", "tidy-prompt",
 ] as const;
 
 export function settingDescriptor(name: string): ClmSettingDescriptor | undefined {
