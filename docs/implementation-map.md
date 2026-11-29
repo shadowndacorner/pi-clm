@@ -128,6 +128,8 @@ Controller sequence:
 
 `prepare -> rename(staging) -> leaseRecheck -> CAS/activate -> publish(visible mirror) -> rollback`
 
+The leaf at draft acceptance anchors the branch. At queueing and activation, the current leaf may extend that anchor through an uninterrupted chain of message entries, including Pi's recorded commit tool call and its result. The verified source prefix still has to match at activation. Capture the current leaf separately at the start of each phase and require that exact leaf through its asynchronous I/O. Tree navigation invalidates the draft even when returning to the original branch.
+
 Every await rechecks session/store, lifecycle epoch, ancestry, durable/runtime revision, digest, policy/settings digest, draft generation, raw-prefix digest, leaf, and mirror generation.
 
 Activation is synchronous and generation/epoch-bound. Snapshot and verify old-active and candidate before activation.

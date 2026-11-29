@@ -852,14 +852,27 @@ function verifyCustomEntry(ctx: ExtensionContext, expected: unknown): void {
 		return locked;
 	}
 
+	/** Between commit phases Pi appends ordinary messages, including the commit call and its result. */
+	function isDraftContinuation(ctx: ExtensionContext, anchor: string | null, tip: string | null): boolean {
+		if (tip === anchor) return true;
+		if (tip === null || anchor === null) return false;
+		const branch = ctx.sessionManager.getBranch();
+		const anchorIndex = branch.findIndex((entry) => entry.id === anchor);
+		if (anchorIndex < 0 || branch.at(-1)?.id !== tip) return false;
+		for (let i = anchorIndex + 1; i < branch.length; i++) {
+			if (branch[i].type !== "message" || branch[i].parentId !== branch[i - 1].id) return false;
+		}
+		return true;
+	}
+
 	/** True only when the draft, store, session, lifecycle, policy and active revision still match. */
-	function draftLeaseValid(ctx: ExtensionContext, draft: PendingDraft, activeStore: MirrorStore): boolean {
+	function draftLeaseValid(ctx: ExtensionContext, draft: PendingDraft, activeStore: MirrorStore, phaseLeaf: string | null): boolean {
 		return pendingDraft === draft &&
 			store === activeStore &&
 			state.enabled &&
 			lifecycleEpoch === draft.lifecycleEpoch &&
 			ctx.sessionManager.getSessionId() === draft.sessionId &&
-			(ctx.sessionManager.getLeafId() ?? null) === draft.leafId &&
+			(ctx.sessionManager.getLeafId() ?? null) === phaseLeaf &&
 			policyEpoch === draft.policyEpoch &&
 			policyDigest() === draft.settingsDigest &&
 			draft.baseRevision === activeRevision();
@@ -881,7 +894,8 @@ function verifyCustomEntry(ctx: ExtensionContext, expected: unknown): void {
 			return "aborted";
 		}
 		const activeStore = store;
-		if (!draftLeaseValid(ctx, draft, activeStore)) {
+		const phaseLeaf = ctx.sessionManager.getLeafId() ?? null;
+		if (!isDraftContinuation(ctx, draft.leafId, phaseLeaf) || !draftLeaseValid(ctx, draft, activeStore, phaseLeaf)) {
 			pendingDraft = undefined;
 			queueOutcomeNotice("Queued draft was discarded because its lease changed.");
 			return "aborted";
@@ -943,7 +957,7 @@ function verifyCustomEntry(ctx: ExtensionContext, expected: unknown): void {
 			documentSeed: `${ctx.sessionManager.getSessionId()}:${draft.checkpoint.sourceDigest}`,
 		});
 		try {
-			await activeStore.write(snapshot.text, draft.storeGeneration, () => draftLeaseValid(ctx, draft, activeStore));
+			await activeStore.write(snapshot.text, draft.storeGeneration, () => draftLeaseValid(ctx, draft, activeStore, phaseLeaf));
 		} catch (error) {
 			pendingDraft = undefined;
 			queueOutcomeNotice(`Queued draft publication failed: ${error instanceof Error ? error.message : String(error)}`);
@@ -951,7 +965,7 @@ function verifyCustomEntry(ctx: ExtensionContext, expected: unknown): void {
 		}
 		// The await is a lease boundary: tree navigation, off/reset, store replacement, or a
 		// newer draft can happen while publication is in flight. Recheck before activation.
-		if (!draftLeaseValid(ctx, draft, activeStore)) {
+		if (!draftLeaseValid(ctx, draft, activeStore, phaseLeaf)) {
 			pendingDraft = undefined;
 			queueOutcomeNotice("Queued draft was discarded because its lease changed during publication.");
 			return "aborted";
@@ -963,7 +977,7 @@ function verifyCustomEntry(ctx: ExtensionContext, expected: unknown): void {
 			activatedAt: draft.createdAt,
 			sessionId: draft.sessionId,
 			lifecycleEpoch: draft.lifecycleEpoch,
-			leafId: draft.leafId,
+			leafId: phaseLeaf,
 			policyEpoch: draft.policyEpoch,
 			settingsDigest: draft.settingsDigest,
 		};
@@ -980,7 +994,8 @@ function verifyCustomEntry(ctx: ExtensionContext, expected: unknown): void {
 		if (!draft) return { ok: false, message: "No accepted draft is pending; edit the mirror first.", details: { queued: false } };
 		const activeStore = store;
 		if (!activeStore) return { ok: false, message: "The mirror store is unavailable; commit is refused.", details: { queued: false } };
-		if (!draftLeaseValid(ctx, draft, activeStore)) {
+		const phaseLeaf = ctx.sessionManager.getLeafId() ?? null;
+		if (!isDraftContinuation(ctx, draft.leafId, phaseLeaf) || !draftLeaseValid(ctx, draft, activeStore, phaseLeaf)) {
 			return { ok: false, message: "The draft's lease or base revision changed; edit and commit again.", details: { queued: false } };
 		}
 		const expectedDigest = draft.renderedDigest ?? draft.acceptedMirrorDigest;
@@ -996,7 +1011,7 @@ function verifyCustomEntry(ctx: ExtensionContext, expected: unknown): void {
 		}
 		// The read awaits, so revalidate the exact draft, store, branch, lifecycle and policy
 		// before mutating queue state.
-		if (!draftLeaseValid(ctx, draft, activeStore) || pendingDraft !== draft) {
+		if (!draftLeaseValid(ctx, draft, activeStore, phaseLeaf) || pendingDraft !== draft) {
 			return { ok: false, message: "The draft or its lease changed while checking the mirror; commit is refused.", details: { queued: false } };
 		}
 		if (current === undefined || textDigest(current) !== expectedDigest) {
@@ -2424,7 +2439,7 @@ function verifyCustomEntry(ctx: ExtensionContext, expected: unknown): void {
 
 		const revision = baselineRevision + 1;
 		const appliedMessage = editingMode === "clm"
-			? `Accepted draft revision ${revision}; commit is queued for the next verified context boundary.`
+			? `Accepted draft revision ${revision}. Call live_context_commit on a subsequent turn to queue it.`
 			: `Applied revision ${revision}; estimated tokens ${beforeTokens}→${afterTokens}.`;
 		// §11 limitation 1 fix: the turn that performed the accepted edit — its
 		// assistant message (mirror write) and tool results — is consumed into the

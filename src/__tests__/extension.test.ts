@@ -1867,6 +1867,34 @@ describe("pi-clm lease and durability boundaries", () => {
 });
 
 describe("CLM queue validation and lease fail-closed", () => {
+	test("Pi appending the commit call and its result preserves the draft on the same branch", async () => {
+		const harness = createHarness([{ id: "edit-result", type: "message", parentId: null, message: rawConversation().at(-1) }]);
+		harness.ctx.sessionManager.getLeafId = () => harness.branch.at(-1)?.id;
+		clmExtension(harness.pi);
+		await emit(harness, "session_start", {});
+		try {
+			const raw = rawConversation();
+			await emit(harness, "context", { messages: raw });
+			const [before] = await emit(harness, "before_agent_start", { systemPrompt: "base" });
+			const path = before.systemPrompt.match(/mirrored at `([^`]+)`/)[1];
+			await writeFile(path, compactSecondTurn(await readFile(path, "utf8")));
+			await emit(harness, "turn_end", { message: {}, toolResults: [] });
+			await emit(harness, "context", { messages: raw });
+			const call = { role: "assistant", content: [{ type: "toolCall", id: "commit", name: "live_context_commit", arguments: {} }] };
+			harness.branch.push({ id: "commit-call", type: "message", parentId: "another-branch", message: call });
+			const commit = harness.tools.get("live_context_commit");
+			assert.equal((await commit.execute("commit", {}, undefined, undefined, harness.ctx)).details.queued, false);
+			harness.branch.at(-1).parentId = "edit-result";
+			assert.equal((await commit.execute("commit", {}, undefined, undefined, harness.ctx)).details.queued, true);
+			const result = { role: "toolResult", toolCallId: "commit", toolName: "live_context_commit", content: "queued" };
+			harness.branch.push({ id: "commit-result", type: "message", parentId: "commit-call", message: result });
+			const [next] = await emit(harness, "context", { messages: [...raw, call, result] });
+			assert.match(JSON.stringify(next.messages), /Committed revision 1/);
+			assert.match(JSON.stringify(next.messages), /Investigation complete/);
+			assert.ok(next.messages.includes(result));
+		} finally { await emit(harness, "session_shutdown", {}); }
+	});
+
 	test("CLM: /clm commit refuses a mirror that changed after draft acceptance", async () => {
 		const harness = createHarness();
 		liveContextExtension(harness.pi, { editingMode: "clm" });
