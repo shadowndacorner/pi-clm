@@ -11,7 +11,9 @@
 import { basename } from "node:path";
 
 import { DEFAULT_BUDGET_POLICY } from "./budget.ts";
-import { DEFAULT_OBSERVATION_CAP } from "./observation.ts";
+import { BUNDLED_STEERING } from "./steering.ts";
+import { DEFAULT_OVERFLOW_GUARD } from "./overflow.ts";
+import { DEFAULT_WARNING_CHARACTERS, resolveObservationCap, type ObservationCapPolicy } from "./observation.ts";
 
 export const CLM_SETTINGS_ENTRY = "pi-clm-settings";
 
@@ -24,7 +26,7 @@ export interface ClmSettings {
 	guard: "withhold" | "off";
 	compaction: "auto" | "off" | "on";
 	/** Characters kept per tool result; undefined disables the cap. */
-	cap?: number;
+	cap?: number | { warn: number };
 	capHead: number;
 	/** Steering document path; undefined is protocol only. */
 	steering?: string;
@@ -48,23 +50,24 @@ export function defaultClmSettings(input: {
 	budget?: { contextBudget?: number; reserve?: number; remindAtFractions?: readonly number[] };
 	overflow?: { mode?: "withhold" | "off" };
 	nativeCompaction?: "auto" | "off" | "on";
-	observationCap?: { maxCharacters?: number; headFraction?: number };
-	steeringPath?: string;
+	observationCap?: Partial<ObservationCapPolicy>;
+	steeringPath?: string | null;
 	oneToolPerTurn?: boolean;
 	sizeTrailer?: boolean;
 	tidyPromptPath?: string;
 }): ClmSettings {
+	const cap = resolveObservationCap(input.observationCap);
 	return {
 		budget: input.budget?.contextBudget,
 		reserve: input.budget?.reserve ?? DEFAULT_BUDGET_POLICY.reserve,
 		reminders: [...(input.budget?.remindAtFractions ?? DEFAULT_BUDGET_POLICY.remindAtFractions)],
-		guard: input.overflow?.mode ?? "withhold",
-		compaction: input.nativeCompaction ?? "auto",
-		cap: input.observationCap?.maxCharacters,
-		capHead: input.observationCap?.headFraction ?? DEFAULT_OBSERVATION_CAP.headFraction,
-		steering: input.steeringPath,
+		guard: input.overflow?.mode ?? DEFAULT_OVERFLOW_GUARD.mode,
+		compaction: input.nativeCompaction ?? "off",
+		cap: cap.mode === "warn" ? { warn: cap.maxCharacters ?? DEFAULT_WARNING_CHARACTERS } : cap.maxCharacters,
+		capHead: cap.headFraction,
+		steering: input.steeringPath === undefined ? BUNDLED_STEERING : input.steeringPath ?? undefined,
 		oneTool: input.oneToolPerTurn === true,
-		trailer: input.sizeTrailer === true,
+		trailer: input.sizeTrailer ?? true,
 		tidyPrompt: input.tidyPromptPath,
 	};
 }
@@ -93,7 +96,8 @@ const VALID_OVERRIDE: Record<keyof ClmSettings, (value: unknown) => boolean> = {
 	reminders: (value) => Array.isArray(value) && value.every((fraction) => isNumber(fraction) && fraction > 0 && fraction < 1),
 	guard: (value) => value === "withhold" || value === "off",
 	compaction: (value) => value === "auto" || value === "off" || value === "on",
-	cap: (value) => value === null || (isNumber(value) && value >= 200),
+	cap: (value) => value === null || (isNumber(value) && value >= 200) ||
+		(typeof value === "object" && "warn" in value && isNumber(value.warn) && value.warn >= 200),
 	capHead: (value) => isNumber(value) && value > 0 && value <= 1,
 	steering: isPath,
 	oneTool: (value) => typeof value === "boolean",
@@ -156,6 +160,7 @@ function parseReminders(text: string): number[] {
 
 function formatCap(settings: ClmSettings): string {
 	if (settings.cap === undefined) return "off";
+	if (typeof settings.cap === "object") return `warn:${formatTokens(settings.cap.warn)}`;
 	const head = Math.round(settings.capHead * 100);
 	return `${formatTokens(settings.cap)} chars${head === 80 ? "" : ` (${head}% head)`}`;
 }
@@ -229,13 +234,19 @@ export const CLM_SETTINGS: readonly ClmSettingDescriptor[] = [
 	{
 		key: "cap",
 		label: "Observation cap",
-		description: "Keep at most this many characters of each tool result in the context (head + tail). The paper used 10k (5k + 5k: \"10k:0.5\"). Env: PI_CLM_OBSERVATION_CAP.",
+		description: "Warn on new results above the threshold (warn:10k), or truncate to a numeric cap (10k:0.5 for equal head and tail). Env: PI_CLM_OBSERVATION_CAP.",
 		// Written as formatCap shows them, so the panel's cycle finds the current value.
-		choices: ["off", "5k chars", "10k chars", "20k chars", "50k chars"],
+		choices: ["warn:10k", "off", "5k chars", "10k chars", "20k chars", "50k chars"],
 		format: formatCap,
 		parse: (text) => {
 			const value = text.trim().toLowerCase();
 			if (value === "off" || value === "0") return { cap: null };
+			if (value === "warn") return { cap: { warn: DEFAULT_WARNING_CHARACTERS } };
+			if (value.startsWith("warn:")) {
+				const warn = parseTokenCount(value.slice(5));
+				if (warn < 200) throw new Error("warning threshold must be at least 200 characters");
+				return { cap: { warn } };
+			}
 			const [chars, head] = value.replace(/\s*chars?$/, "").split(":");
 			const cap = parseTokenCount(chars ?? "");
 			if (cap < 200) throw new Error("observation cap must be at least 200 characters");

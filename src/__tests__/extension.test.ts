@@ -1185,9 +1185,40 @@ describe("pi-clm entry point", () => {
 			assert.match(harness.notifications.at(-1)!, /⚠ steering document not loaded/);
 		} finally { await emit(harness, "session_shutdown", {}); }
 	});
+	test("default warnings annotate only fresh oversized results and preserve the prefix across budget pressure", async () => {
+		const harness = createHarness();
+		clmExtension(harness.pi);
+		harness.ctx.model = { contextWindow: 16_384 };
+		await emit(harness, "session_start", { reason: "startup" });
+		try {
+			const prompt = (await emit(harness, "before_agent_start", { systemPrompt: "base" }))[0].systemPrompt;
+			assert.match(prompt, /Context-management guidance \(house-brief\.md\)/);
+			const raw = rawConversation();
+			const text = "x".repeat(10_000);
+			const event = { toolName: "read", toolCallId: "large", input: {}, content: [{ type: "text", text }], isError: false };
+			const boundary = (await emit(harness, "tool_result", event))[0];
+			assert.match(boundary.content[0].text, /\[context: ~/);
+			assert.doesNotMatch(boundary.content[0].text, /Large tool result/);
+			const oversized = { ...event, content: [...event.content, { type: "text", text: "!" }] };
+			const { content } = (await emit(harness, "tool_result", oversized))[0];
+			assert.deepEqual(content[0], event.content[0]);
+			assert.match(content[1].text, /^!\n.*10,001 characters.*tidying this result now/);
+			raw.push({ role: "assistant", content: [{ type: "toolCall", id: "large", name: "read", arguments: {} }], timestamp: 4 } as LiveContextMessage,
+				{ role: "toolResult", toolCallId: "large", toolName: "read", content, timestamp: 5 } as LiveContextMessage);
+			const first = (await emit(harness, "context", { messages: raw }))[0].messages;
+			assert.deepEqual(first.slice(0, raw.length), raw);
+			const next = (await emit(harness, "context", { messages: [...raw, { role: "user", content: "y".repeat(65_536) }] }))[0].messages;
+			assert.deepEqual(next.slice(0, raw.length), first.slice(0, raw.length));
+			await harness.commands.get("clm").handler("config trailer off", harness.ctx);
+			assert.match((await emit(harness, "tool_result", oversized))[0].content[1].text, /Large tool result/);
+			await harness.commands.get("clm").handler("config cap off", harness.ctx);
+			assert.equal((await emit(harness, "tool_result", oversized))[0], undefined);
+		} finally { await emit(harness, "session_shutdown", {}); }
+	});
+
 	test("CLM: overflow guard withholds the oldest tool results of the raw suffix and the mirror shows the notes", async () => {
 		const harness = createHarness();
-		liveContextExtension(harness.pi, { editingMode: "clm", budget: { contextBudget: 3000, reserve: 500, remindAtFractions: [] , remindAtReserve: false } });
+		liveContextExtension(harness.pi, { editingMode: "clm", overflow: { mode: "withhold" }, budget: { contextBudget: 3000, reserve: 500, remindAtFractions: [] , remindAtReserve: false } });
 		harness.ctx.model = { contextWindow: 100_000 };
 		harness.ctx.getSystemPrompt = () => "";
 		await emit(harness, "session_start", { reason: "startup" });
@@ -1224,7 +1255,7 @@ describe("pi-clm entry point", () => {
 	});
 	test("CLM: provider counts calibrate the estimator and the guard withholds more; threshold compaction is cancelled while the context fits", async () => {
 		const harness = createHarness();
-		liveContextExtension(harness.pi, { editingMode: "clm", budget: { contextBudget: 6000, reserve: 1000, remindAtFractions: [], remindAtReserve: false } });
+		liveContextExtension(harness.pi, { editingMode: "clm", overflow: { mode: "withhold" }, nativeCompaction: "auto", budget: { contextBudget: 6000, reserve: 1000, remindAtFractions: [], remindAtReserve: false } });
 		harness.ctx.model = { contextWindow: 100_000 };
 		harness.ctx.getSystemPrompt = () => "";
 		await emit(harness, "session_start", { reason: "startup" });
@@ -1296,7 +1327,7 @@ describe("pi-clm entry point", () => {
 
 	test("CLM settings: /clm config changes apply now, persist on the branch, survive resume, and reset", async () => {
 		const harness = createHarness();
-		liveContextExtension(harness.pi, { editingMode: "clm", budget: { contextBudget: 10_000 } });
+		liveContextExtension(harness.pi, { editingMode: "clm", overflow: { mode: "withhold" }, steeringPath: null, budget: { contextBudget: 10_000 } });
 		harness.ctx.model = { contextWindow: 100_000 };
 		harness.ctx.getSystemPrompt = () => "";
 		await emit(harness, "session_start", { reason: "startup" });
@@ -1334,10 +1365,10 @@ describe("pi-clm entry point", () => {
 			await harness.commands.get("clm").handler("config colour blue", harness.ctx);
 			assert.match(harness.notifications.at(-1)!, /Unknown setting "colour"/);
 			await harness.commands.get("clm").handler("config cap", harness.ctx);
-			assert.match(harness.notifications.at(-1)!, /Observation cap: off — Keep at most/);
+			assert.match(harness.notifications.at(-1)!, /Observation cap: warn:10k — Warn on new results/);
 
 			const resumed = createHarness([...harness.branch]);
-			liveContextExtension(resumed.pi, { editingMode: "clm", budget: { contextBudget: 10_000 } });
+			liveContextExtension(resumed.pi, { editingMode: "clm", overflow: { mode: "withhold" }, steeringPath: null, budget: { contextBudget: 10_000 } });
 			resumed.ctx.model = { contextWindow: 100_000 };
 			resumed.ctx.getSystemPrompt = () => "";
 			await emit(resumed, "session_start", { reason: "resume" });
@@ -1357,7 +1388,7 @@ describe("pi-clm entry point", () => {
 
 	test("CLM settings: a change that cannot be saved does not take effect", async () => {
 		const harness = createHarness();
-		liveContextExtension(harness.pi, { editingMode: "clm", budget: { contextBudget: 10_000 } });
+		liveContextExtension(harness.pi, { editingMode: "clm", overflow: { mode: "withhold" }, steeringPath: null, budget: { contextBudget: 10_000 } });
 		harness.ctx.model = { contextWindow: 100_000 };
 		harness.ctx.getSystemPrompt = () => "";
 		const append = harness.pi.appendEntry.bind(harness.pi);
@@ -1389,7 +1420,7 @@ describe("pi-clm entry point", () => {
 		const harness = createHarness([
 			{ type: "custom", id: "s1", parentId: null, timestamp: new Date().toISOString(), customType: "pi-clm-settings", data: { version: 1, overrides: { reminders: "50/75", guard: "off" } } },
 		]);
-		liveContextExtension(harness.pi, { editingMode: "clm", budget: { contextBudget: 10_000 } });
+		liveContextExtension(harness.pi, { editingMode: "clm", overflow: { mode: "withhold" }, steeringPath: null, budget: { contextBudget: 10_000 } });
 		harness.ctx.model = { contextWindow: 100_000 };
 		harness.ctx.getSystemPrompt = () => "";
 		await emit(harness, "session_start", { reason: "resume" });
@@ -1608,7 +1639,7 @@ describe("pi-clm entry point", () => {
 
 	test("CLM without parity switches leaves tool calls and results alone", async () => {
 		const harness = createHarness();
-		liveContextExtension(harness.pi, { editingMode: "clm" });
+		liveContextExtension(harness.pi, { editingMode: "clm", sizeTrailer: false });
 		await emit(harness, "session_start", { reason: "startup" });
 		try {
 			await emit(harness, "turn_start", {});

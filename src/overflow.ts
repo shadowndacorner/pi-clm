@@ -25,7 +25,7 @@ export interface OverflowGuardPolicy {
 	mode: "withhold" | "off";
 }
 
-export const DEFAULT_OVERFLOW_GUARD: OverflowGuardPolicy = { mode: "withhold" };
+export const DEFAULT_OVERFLOW_GUARD: OverflowGuardPolicy = { mode: "off" };
 
 export function overflowGuardFromEnv(env: NodeJS.ProcessEnv = process.env): Partial<OverflowGuardPolicy> {
 	const raw = env.PI_CLM_OVERFLOW?.trim();

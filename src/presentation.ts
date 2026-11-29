@@ -122,7 +122,7 @@ export function systemGuidance(
 
 Your working conversation is mirrored at \`${path}\` before every model request. What you write
 there is what you will see next; raw Pi history stays intact. Your edit is validated at turn_end
-and takes effect on the next request.
+as a draft. After validation, call live_context_commit to apply it at the next verified request.
 
 TIDY is the default operation: shorten or replace individual block bodies **in place**, keep every
 header you retain, and touch only material your own work has made redundant. Do
@@ -157,14 +157,14 @@ nonce. To add a block, copy a current header, give it a unique \`new-NAME\` id (
 protected=false, and choose a role label (for example \`notes\`); ids of existing blocks come only
 from current headers. Custom role labels are context notes, never provider system instructions.
 Growth and same-size edits are allowed; neither guarantees that the next provider request fits.
-Native Pi compaction remains enabled. Annotation tools preserve exact sources outside the mirror;
-do not copy their notes into it. Only completed edits at the turn boundary are committed;
+Annotation tools preserve exact sources outside the mirror;
+do not copy their notes into it. Finish the write before the turn ends;
 background writers are unsupported.
 
 FULL REWRITE is the exception, not the default: delete every [[CTX_TURN ...]] header line and
 write free text, which becomes one notes block placed after your owner turns. Reach for it only
-when localized trims cannot free enough room for the next request, and state the reason in the
-notes block. Never use it because the context feels untidy. A draft that still carries headers
+when localized trims cannot free enough room for the next request, and put the declaration on its own line before the summary:
+[[CLM REWRITE revision=<current revision> document=<current nonce> reason=<reason>]]. Never use it because the context feels untidy. A draft that still carries headers
 from an earlier revision is rejected as stale — it is never treated as a rewrite.`;
 	return `## Live context management
 

@@ -36,14 +36,12 @@ the model how much room it has.
 
 ## What runs without the model
 
-Two things run on their own, because a single turn with many parallel tool calls can
-outrun any reminder:
+CLM appends a size estimate when a tool result arrives and warns when the result exceeds
+10,000 text characters. The model can extract the useful evidence and tidy that result
+while it is recent. CLM calibrates its estimates against provider usage on later requests.
 
-- **Overflow guard** — if the estimated request exceeds the budget (default: the model's
-  context window minus generation headroom), the oldest tool results after the last edit
-  are swapped for one-line notes pointing at files with the full text.
-- **Calibration** — the size estimate is corrected against the provider's own count of
-  each request, so dense content (code, random strings) does not slip past the budget.
+The overflow guard is opt-in. When enabled, it can replace the oldest eligible tool
+results with notes pointing to saved files as the request approaches its limit.
 
 Pi's automatic compaction is paused in CLM mode; it measures the raw transcript and would
 discard the model's edits. Manual `/compact` still works, but it summarizes the raw

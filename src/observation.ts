@@ -1,5 +1,5 @@
 /**
- * Observation cap: bound the size of each tool result in the *effective* context.
+ * Observation policy: warn on new oversized results by default. A numeric cap opts into truncation.
  *
  * One assistant turn can fan out into many parallel tool calls whose results land in the
  * context together, before any turn-boundary reminder can be acted on. Capping each
@@ -13,19 +13,29 @@
 
 import type { LiveContextMessage } from "./types.ts";
 
+export const DEFAULT_WARNING_CHARACTERS = 10_000;
+
 export interface ObservationCapPolicy {
-	/** Maximum characters of text kept per tool result. `undefined` disables the cap. */
+	mode: "warn" | "truncate" | "off";
+	/** Threshold in text characters for warnings or truncation. `undefined` disables the cap. */
 	maxCharacters?: number;
 	/** Fraction of the kept text taken from the start; the rest comes from the end. */
 	headFraction: number;
 }
 
-export const DEFAULT_OBSERVATION_CAP: ObservationCapPolicy = { headFraction: 0.8 };
+export const DEFAULT_OBSERVATION_CAP: ObservationCapPolicy = { mode: "warn", maxCharacters: DEFAULT_WARNING_CHARACTERS, headFraction: 0.8 };
 
 /** `PI_CLM_OBSERVATION_CAP=10000` or `10000:0.5` (characters[:head fraction]); the paper used 5k+5k, i.e. `10000:0.5`. */
 export function observationCapFromEnv(env: NodeJS.ProcessEnv = process.env): Partial<ObservationCapPolicy> {
 	const raw = env.PI_CLM_OBSERVATION_CAP?.trim();
-	if (!raw || raw === "off" || raw === "0") return {};
+	if (!raw) return {};
+	if (raw === "off" || raw === "0") return { mode: "off" };
+	if (raw === "warn") return { mode: "warn" };
+	if (raw.startsWith("warn:")) {
+		const maxCharacters = Number(raw.slice(5));
+		if (!Number.isInteger(maxCharacters) || maxCharacters < 200) throw new Error("PI_CLM_OBSERVATION_CAP warning threshold must be at least 200 characters");
+		return { mode: "warn", maxCharacters };
+	}
 	const [charsPart, headPart] = raw.split(":");
 	const value = Number(charsPart);
 	if (!Number.isFinite(value) || value <= 0) {
@@ -41,7 +51,9 @@ export function observationCapFromEnv(env: NodeJS.ProcessEnv = process.env): Par
 }
 
 export function resolveObservationCap(overrides: Partial<ObservationCapPolicy> | undefined): ObservationCapPolicy {
-	const merged = { ...DEFAULT_OBSERVATION_CAP, ...(overrides ?? {}) };
+	const mode = overrides?.mode ?? (overrides?.maxCharacters === undefined ? "warn" : "truncate");
+	const merged = { ...DEFAULT_OBSERVATION_CAP, ...overrides, mode };
+	if (mode === "off") merged.maxCharacters = undefined;
 	if (merged.maxCharacters !== undefined && (!Number.isFinite(merged.maxCharacters) || merged.maxCharacters < 200)) {
 		throw new Error(`observation cap must be at least 200 characters, got ${String(merged.maxCharacters)}`);
 	}
@@ -69,7 +81,7 @@ export function truncationMarker(shown: number, total: number): string {
 
 /** Cap one tool result. Returns the same object when nothing changes. */
 export function capToolResult(message: LiveContextMessage, policy: ObservationCapPolicy): LiveContextMessage {
-	if (policy.maxCharacters === undefined || message.role !== "toolResult") return message;
+	if (policy.mode !== "truncate" || policy.maxCharacters === undefined || message.role !== "toolResult") return message;
 	const details = message.details as Record<string, unknown> | undefined;
 	if (details?.piClmObservationCap === true) return message;
 	const content = message.content;
@@ -100,7 +112,7 @@ const cappedCache = new WeakMap<LiveContextMessage, Map<string, LiveContextMessa
 
 /** Cap every tool result in `messages`; unchanged messages are returned as-is. */
 export function capObservations(messages: LiveContextMessage[], policy: ObservationCapPolicy): LiveContextMessage[] {
-	if (policy.maxCharacters === undefined) return messages;
+	if (policy.mode !== "truncate" || policy.maxCharacters === undefined) return messages;
 	let changed = false;
 	const output = messages.map((message) => {
 		if (message.role !== "toolResult") return message;

@@ -112,7 +112,7 @@ import {
 	sanitizeOverrides,
 	settingDescriptor,
 } from "./settings.ts";
-import { loadSteeringDocument, steeringPromptSection, type SteeringDocument } from "./steering.ts";
+import { BUNDLED_STEERING, loadSteeringDocument, steeringPromptSection, type SteeringDocument } from "./steering.ts";
 import type { LiveContextMessage, TurnBaseline } from "./types.ts";
 import {
 	buildLiveContextViewModel,
@@ -219,17 +219,17 @@ export interface LiveContextExtensionOptions {
 	editingMode?: "conservative" | "clm";
 	/** CLM-mode budget/reminder policy. Ignored in conservative mode, which keeps the percentage tiers. */
 	budget?: Partial<BudgetPolicyConfig>;
-	/** CLM-mode cap on each tool result in the effective context. Off unless `maxCharacters` is set. */
+	/** CLM-mode cap on each tool result in the effective context. Warns by default; a numeric cap opts into truncation. */
 	observationCap?: Partial<ObservationCapPolicy>;
 	/** CLM-mode steering document appended to the system prompt; strategy lives here, not in the harness. */
-	steeringPath?: string;
+	steeringPath?: string | null;
 	/** CLM-mode overflow guard: withhold the oldest tool results when the estimated request exceeds the limit. */
 	overflow?: Partial<OverflowGuardPolicy>;
 	/**
-	 * CLM-mode policy for Pi's automatic compaction. `auto` (default) cancels threshold
+	 * CLM-mode policy for Pi's automatic compaction. `auto` cancels threshold
 	 * compactions whenever a budget is enforced by the overflow guard — Pi measures the raw
 	 * transcript, which CLM never shrinks, and its summary would discard the model's edits.
-	 * `off` cancels every automatic compaction (manual /compact still works). `on` leaves Pi
+	 * `off` (default) cancels every automatic compaction (manual /compact still works). `on` leaves Pi
 	 * alone.
 	 */
 	nativeCompaction?: "auto" | "off" | "on";
@@ -297,9 +297,9 @@ function policyDigest(): string {
 	let pendingOverflowNotice: string | undefined;
 	const calibrator = new EstimateCalibrator({ initial: options.estimateFactor });
 	let oneToolPerTurn = editingMode === "clm" && options.oneToolPerTurn === true;
-	let sizeTrailer = editingMode === "clm" && options.sizeTrailer === true;
+	let sizeTrailer = editingMode === "clm" && (options.sizeTrailer ?? true);
 	let toolCallsThisTurn = 0;
-	let nativeCompaction = options.nativeCompaction ?? "auto";
+	let nativeCompaction = options.nativeCompaction ?? "off";
 	let steering: SteeringDocument | undefined;
 	let steeringError: string | undefined;
 	// CLM settings: defaults come from the options (environment at load); the panel and
@@ -307,7 +307,6 @@ function policyDigest(): string {
 	const baseSettings = defaultClmSettings(options);
 	let settingsOverrides: ClmSettingsOverrides = {};
 	let settings: ClmSettings = baseSettings;
-	const bundledSteering = join(EXTENSION_DIR, "..", "steering", "house-brief.md");
 	/** Path the current `steering` / `steeringError` belong to; null until first applied. */
 	let loadedSteeringPath: string | undefined | null = null;
 	const budgetTracker = new BudgetTracker();
@@ -405,7 +404,11 @@ function policyDigest(): string {
 		return {
 			settings: next,
 			budgetPolicy: nextBudgetPolicy,
-			observationCap: resolveObservationCap({ maxCharacters: next.cap, headFraction: next.capHead }),
+			observationCap: resolveObservationCap({
+				mode: typeof next.cap === "object" ? "warn" : next.cap === undefined ? "off" : "truncate",
+				maxCharacters: typeof next.cap === "object" ? next.cap.warn : next.cap,
+				headFraction: next.capHead,
+			}),
 			steering: nextSteering,
 			steeringError: nextSteeringError,
 		};
@@ -465,7 +468,7 @@ function policyDigest(): string {
 	function changeSetting(key: string, text: string, ctx: ExtensionContext): string {
 		const descriptor = settingDescriptor(key);
 		if (!descriptor) throw new Error(`Unknown setting "${key}". Settings: ${CLM_SETTING_COMMAND_KEYS.join(", ")}.`);
-		const parsed = descriptor.parse(text, bundledSteering);
+		const parsed = descriptor.parse(text, BUNDLED_STEERING);
 		const nextOverrides: ClmSettingsOverrides = { ...settingsOverrides, ...parsed };
 		// Store only what differs from the default, so "changed" means changed.
 		for (const [name, value] of Object.entries(parsed) as [keyof ClmSettings, unknown][]) {
@@ -2327,15 +2330,24 @@ function verifyCustomEntry(ctx: ExtensionContext, expected: unknown): void {
 	pi.on("before_provider_request", () => undefined);
 
 	pi.on("tool_result", (event, ctx) => {
-		if (!sizeTrailer || !state.enabled) return undefined;
-		const resolved = resolveBudget(budgetPolicy, ctx.model?.contextWindow);
-		if (!resolved) return undefined;
-		const content = Array.isArray(event.content) ? [...event.content] : [];
-		const resultTokens = calibrator.apply(
-			content.reduce<number>((total, part) => total + (part && typeof part === "object" && (part as { type?: string }).type === "text" ? estimateTextTokens(String((part as { text?: unknown }).text ?? "")) : 0), 0),
-		);
-		const approx = (lastBudgetReading?.estimated ?? 0) + resultTokens;
-		const trailer = `\n[context: ~${approx.toLocaleString("en-US")} of ${resolved.budget.toLocaleString("en-US")} tokens after this result]`;
+		if (editingMode !== "clm" || !state.enabled) return undefined;
+		const warnAt = observationCap.mode === "warn" ? observationCap.maxCharacters : undefined;
+		if (warnAt === undefined && !sizeTrailer) return undefined;
+		const content = [...event.content];
+		const textParts = content.filter((part) => part.type === "text");
+		const characters = textParts.reduce((sum, part) => sum + part.text.length, 0);
+		const notices: string[] = [];
+		if (warnAt !== undefined && characters > warnAt) {
+			notices.push(`[pi-clm] Large tool result (${characters.toLocaleString("en-US")} characters). Once you have the evidence you need, consider tidying this result now while the cached prefix before it is still reusable.`);
+		}
+		const resolved = sizeTrailer && resolveBudget(budgetPolicy, ctx.model?.contextWindow);
+		if (resolved) {
+			const resultTokens = calibrator.apply(textParts.reduce((sum, part) => sum + estimateTextTokens(part.text), 0));
+			const approx = (lastBudgetReading?.estimated ?? 0) + resultTokens;
+			notices.push(`[context: ~${approx.toLocaleString("en-US")} of ${resolved.budget.toLocaleString("en-US")} tokens after this result]`);
+		}
+		if (notices.length === 0) return undefined;
+		const trailer = "\n" + notices.join("\n");
 		const lastText = [...content].reverse().find((part) => part && typeof part === "object" && (part as { type?: string }).type === "text") as { type: "text"; text: string } | undefined;
 		if (lastText) {
 			const index = content.lastIndexOf(lastText);

@@ -10,6 +10,8 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { basename, resolve } from "node:path";
 
+export const BUNDLED_STEERING = resolve(import.meta.dirname, "../steering/house-brief.md");
+
 export interface SteeringDocument {
 	path: string;
 	name: string;
@@ -18,9 +20,10 @@ export interface SteeringDocument {
 	hash: string;
 }
 
-export function steeringPathFromEnv(env: NodeJS.ProcessEnv = process.env): string | undefined {
+export function steeringPathFromEnv(env: NodeJS.ProcessEnv = process.env): string | null | undefined {
 	const raw = env.PI_CLM_STEERING?.trim();
-	if (!raw || raw === "none" || raw === "off") return undefined;
+	if (raw === undefined) return undefined;
+	if (!raw || raw === "none" || raw === "off") return null;
 	return raw;
 }
 

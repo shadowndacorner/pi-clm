@@ -1,7 +1,7 @@
 # Configuration
 
 Everything is optional; with no configuration, the budget is the model's context window
-and the overflow guard, calibration and reminders are on.
+and the model decides when to tidy. Each new tool result gets a size estimate when the budget is known. Results above 10,000 text characters also get a suggestion to tidy while the result is recent.
 
 Environment variables set the defaults for every session. The **settings** page of the
 panel (`/clm settings`) and `/clm config` change them for the current session; those
@@ -18,12 +18,12 @@ Values keep their case (paths), names do not.
 | `budget`         | token budget the reminders and the overflow guard measure against                                                 | `200k`, `1.5m`, `200000`, or `window`         | model window |
 | `reserve`        | generation headroom kept below the budget; the last reminder fires at budget − reserve                            | `2048`, `2k`                                  | `2048`       |
 | `reminders`      | budget fractions at which a `[CLM BUDGET]` note is added to the model's context                                   | `50/75/90%`, `75/90%`, `90%`, `off`           | `50/75/90%`  |
-| `guard`          | overflow guard: above budget − reserve, withhold the oldest tool results                                          | `on`, `off`                                   | `on`         |
-| `compaction`     | Pi's automatic compaction: `auto` pauses it while the guard enforces the budget, `off` always, `on` leaves Pi alone | `auto`, `off`, `on`                          | `auto`       |
-| `cap`            | max characters kept per tool result (head + tail)                                                                 | `10k`, `10000`, `10k:0.5` (head fraction), `off` | off       |
-| `steering`       | markdown file with your context-management strategy, appended to the system prompt                                | `house` (the bundled `steering/house-brief.md`), a path, `none` | off |
+| `guard`          | overflow guard: above budget − reserve, withhold the oldest tool results                                          | `on`, `off`                                   | off          |
+| `compaction`     | Pi's automatic compaction: `auto` pauses it while the guard enforces the budget, `off` always, `on` leaves Pi alone | `auto`, `off`, `on`                          | off          |
+| `cap`            | warn on a fresh oversized result or truncate to a numeric cap                                                                 | `warn`, `warn:20k`, `10k`, `10k:0.5`, `off` | `warn:10k`       |
+| `steering`       | markdown file with your context-management strategy, appended to the system prompt                                | `house` (the bundled `steering/house-brief.md`), a path, `none` | house |
 | `one-tool`       | paper-harness parity: block every tool call after the first in a turn                                             | `on`, `off`                                   | off          |
-| `trailer`        | paper-harness parity: append `[context: ~N of B tokens]` to every tool result                                     | `on`, `off`                                   | off          |
+| `trailer`        | append `[context: ~N of B tokens]` to every tool result                                     | `on`, `off`                                   | on          |
 | `tidy-prompt` | markdown template `/clm-tidy` sends instead of the built-in prompt                                             | a path, `default`                             | built in     |
 
 ## Environment variables
@@ -40,7 +40,7 @@ saying which variable is wrong.
 | `PI_CLM_REMIND_AT`          | fractions separated by commas, e.g. `0.5,0.75,0.9`; `off` or `none` for no reminders | `reminders` |
 | `PI_CLM_OVERFLOW`           | `withhold` or `off`                                                              | `guard`         |
 | `PI_CLM_NATIVE_COMPACTION`  | `auto`, `off` or `on`                                                            | `compaction`    |
-| `PI_CLM_OBSERVATION_CAP`    | a number of characters, e.g. `10000`, or `10000:0.5` with the head fraction; `off` or `0` | `cap`  |
+| `PI_CLM_OBSERVATION_CAP`    | `warn`, `warn:20000`, a numeric truncation cap such as `10000`, or `10000:0.5` with the head fraction; `off` or `0` | `cap`  |
 | `PI_CLM_STEERING`           | a path to a markdown file (for the bundled brief, its path: `<package>/steering/house-brief.md`); `none` or `off` | `steering` |
 | `PI_CLM_ONE_TOOL_PER_TURN`  | `1`, `true`, `on` or `yes`; anything else is off                                 | `one-tool`      |
 | `PI_CLM_SIZE_TRAILER`       | `1`, `true`, `on` or `yes`; anything else is off                                 | `trailer`       |
@@ -56,8 +56,7 @@ saying which variable is wrong.
   the provider's own count of each request. Dense content (code, random strings) can be
   twice as many tokens as the estimate; for a run that starts with such data,
   `PI_CLM_ESTIMATE_FACTOR=2` avoids one oversized first request.
-- **Steering.** The harness text stays protocol-only; a steering document is the one place
-  for strategy. `/clm settings` shows the document's name and SHA-256 prefix, so an
+- **Steering.** The built-in prompt teaches the editing protocol. The bundled brief adds guidance on cache reuse and evidence retention. `/clm settings` shows the document's name and SHA-256 prefix, so an
   experiment can record which brief was used.
 - **Tidy prompt.** A template may use `{{mirror}}`, `{{current}}`, `{{budget}}` and
   `{{instructions}}`; unknown placeholders stay as written, and text typed after

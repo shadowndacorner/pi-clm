@@ -235,8 +235,7 @@ compaction still resets the projection as before.
 system prompt after the protocol section as `## Context-management guidance (<name>)`.
 Loaded when the setting is applied (startup, resume, or a change on the settings page),
 hashed (SHA-256 prefix shown on the settings page), and never part of
-the mirror. This is the only sanctioned channel for strategy; the harness text stays
-protocol-only. `steering/house-brief.md` ships as an example brief.
+the mirror. The bundled default, `steering/house-brief.md`, adds cache and evidence-retention guidance to the editing protocol.
 
 **Paper-harness parity switches** (index.ts, CLM mode): `oneToolPerTurn` blocks every tool
 call after the first in an assistant turn through the `tool_call` hook (the paper's harness
@@ -247,7 +246,7 @@ shows the current size in every observation). The observation cap accepts a head
 (`10000:0.5` = the paper's 5k+5k). The settings page shows each switch; `/clm status`
 lists any that differ from the defaults.
 
-`src/observation.ts`: an optional per-tool-result character cap (`PI_CLM_OBSERVATION_CAP`)
+`src/observation.ts`: the default observation policy warns once on each new result above 10,000 text characters. An explicit numeric character cap (`PI_CLM_OBSERVATION_CAP`) is
 applied to the *effective* messages in the `context` hook, after Pi's own exclusions and
 before rendering. Oversized results keep a head (80 %) and tail (20 %) with an omission
 note and a marker stating how much was cut. Capped objects are cached per source message
@@ -398,7 +397,7 @@ chooses, never to the validator.
 | protected turns | first and latest user message         | none                                                  |
 | order           | source order enforced                 | document order followed                               |
 | new blocks      | rejected                              | `id=new-*` inserts; any role label                    |
-| guidance        | surgical-edit skill loaded            | short protocol-only system text, no strategy          |
+| guidance        | surgical-edit skill loaded            | editing protocol and configurable house brief          |
 | reminders       | 50/75% of the model window            | token budget with reserve; 50/75/90% + budget−reserve |
 | commands        | `/live-context`, `/live-context-view` | `/clm` panel, `/clm status`, `/clm config`            |
 
@@ -460,8 +459,7 @@ deliberate design boundary, not an omission:
   Pi's native compaction path would mean replacing Pi's summarization of the
   raw transcript and re-anchoring every checkpoint mid-history: a redesign of
   the recovery protocol, not a bug fix. The existing mitigations stand:
-  automatic compaction is paused by default (`compaction` setting `auto`)
-  while the overflow guard enforces the budget, and the model can tidy its context
+  automatic compaction is paused by default (`compaction` setting `off`), and the model can tidy its context
   via mirror edits or `/clm-tidy`. Manual `/compact` remains an explicit
   operator action that intentionally resets the projection to the summarized
   raw baseline. Revisit only with a dedicated design.

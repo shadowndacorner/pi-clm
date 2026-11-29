@@ -12,13 +12,15 @@ const big = (n: number) => Array.from({ length: n }, (_v, i) => `line ${i}`).joi
 describe("observation cap", () => {
 	test("env parsing and validation", () => {
 		assert.deepEqual(observationCapFromEnv({}), {});
-		assert.deepEqual(observationCapFromEnv({ PI_CLM_OBSERVATION_CAP: "off" }), {});
+		assert.deepEqual(observationCapFromEnv({ PI_CLM_OBSERVATION_CAP: "off" }), { mode: "off" });
 		assert.deepEqual(observationCapFromEnv({ PI_CLM_OBSERVATION_CAP: "10000" }), { maxCharacters: 10_000 });
 		assert.deepEqual(observationCapFromEnv({ PI_CLM_OBSERVATION_CAP: "10000:0.5" }), { maxCharacters: 10_000, headFraction: 0.5 });
 		assert.throws(() => observationCapFromEnv({ PI_CLM_OBSERVATION_CAP: "10000:2" }), /head fraction/);
 		assert.throws(() => observationCapFromEnv({ PI_CLM_OBSERVATION_CAP: "many" }), /positive number/);
 		assert.throws(() => resolveObservationCap({ maxCharacters: 10 }), /at least 200/);
-		assert.equal(resolveObservationCap(undefined).maxCharacters, undefined);
+		assert.equal(resolveObservationCap(undefined).mode, "warn");
+		assert.equal(resolveObservationCap(undefined).maxCharacters, 10_000);
+		assert.deepEqual(observationCapFromEnv({ PI_CLM_OBSERVATION_CAP: "warn:500" }), { mode: "warn", maxCharacters: 500 });
 	});
 	test("only oversized tool results change; head and tail are kept with a marker", () => {
 		const policy = resolveObservationCap({ maxCharacters: 1000 });
@@ -57,7 +59,7 @@ describe("observation cap", () => {
 describe("steering document", () => {
 	test("env, load, hash, prompt section and status", () => {
 		assert.equal(steeringPathFromEnv({}), undefined);
-		assert.equal(steeringPathFromEnv({ PI_CLM_STEERING: "none" }), undefined);
+		assert.equal(steeringPathFromEnv({ PI_CLM_STEERING: "none" }), null);
 		const dir = mkdtempSync(join(tmpdir(), "pi-clm-steering-"));
 		const path = join(dir, "brief.md");
 		writeFileSync(path, "Compact at sub-question boundaries.\n");
@@ -74,7 +76,7 @@ describe("steering document", () => {
 	});
 	test("the shipped house-brief steering document loads", () => {
 		const doc = loadSteeringDocument(new URL("../../steering/house-brief.md", import.meta.url).pathname);
-		assert.match(doc.text, /When to act/);
-		assert.match(doc.text, /Never fabricate/);
+		assert.match(doc.text, /reprocess the conversation/);
+		assert.match(doc.text, /source path/);
 	});
 });
