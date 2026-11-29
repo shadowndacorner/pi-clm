@@ -307,6 +307,26 @@ describe("live-context extension lifecycle", () => {
 		await emit(harness, "session_shutdown", { type: "session_shutdown", reason: "quit" });
 	});
 
+	test("Pi 1.3 verifies the conversation-only context event against the host projection", async () => {
+		const harness = createHarness();
+		harness.autoLedger = false;
+		const user = { role: "user", content: "first message", timestamp: 1 };
+		const system = { role: "system", content: "host prompt and tool declarations", timestamp: 2 };
+		const entries = [system, user].map((message, i) => ({ sourceEntry: { id: String(i) }, messages: [message] }));
+		harness.ctx.sessionManager.buildSessionProjection = () => ({ entries });
+		clmExtension(harness.pi);
+		await emit(harness, "session_start", {});
+		try {
+			const [result] = await emit(harness, "context", { messages: [user] });
+			assert.deepEqual(result.messages, [user]);
+			assert.equal(harness.notifications.some((line) => line.includes("provenance is unknown")), false);
+			// The hook cannot introduce its own system message, even when it matches the ledger's.
+			const [rejected] = await emit(harness, "context", { messages: [system, user] });
+			assert.equal(rejected.messages.at(-1).customType, "live-context-notice");
+			assert.equal(rejected.messages.some((message: LiveContextMessage) => message.role === "system"), false);
+		} finally { await emit(harness, "session_shutdown", {}); }
+	});
+
 	test("resume recovers checkpoints invalidated only by persisted auto-retry errors", async () => {
 		const anchorSource: LiveContextMessage[] = [
 			{ role: "user", content: "task", timestamp: 1 },

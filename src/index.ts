@@ -211,6 +211,11 @@ function requiredToolText(value: string | undefined, name: string): string {
 	return text;
 }
 
+/** Pi reserves system messages and tool declarations for its separate system-aware hook. */
+function contextHookMessages(ledger: LiveContextMessage[]): LiveContextMessage[] {
+	return ledger.filter((message) => message.role !== "system");
+}
+
 function sameMessageSequence(left: LiveContextMessage[], right: LiveContextMessage[]): boolean {
 	return left.length === right.length && left.every((message, index) => message === right[index]);
 }
@@ -1124,40 +1129,33 @@ function verifyCustomEntry(ctx: ExtensionContext, expected: unknown): void {
 				entries?: Array<{ sourceEntry?: { id?: unknown }; messages?: unknown }>;
 			};
 		};
-		// Pi 0.85 exposes buildContextEntries/sessionEntryToContextMessages. Use those
-		// as the real entry ledger, retaining entry ids for stable replay.
-		if (typeof manager.buildContextEntries === "function") {
-			try {
-				const entries = manager.buildContextEntries();
-				if (Array.isArray(entries) && entries.length > 0) {
-					const refs: BranchEntryLike[] = [];
-					for (const entry of entries) {
-						const id = (entry as { id?: unknown })?.id;
-						if (typeof id !== "string" || id.length === 0) continue;
-						const messages = sessionEntryToContextMessages(entry as never) as LiveContextMessage[];
-						refs.push({ id, messages });
-					}
-					if (refs.length > 0) return refs;
-				}
-			} catch {
-				// Fall through to the older projection shape when the host supplies it.
-			}
-		}
-		if (typeof manager.buildSessionProjection !== "function") return undefined;
-		let projection: { entries?: Array<{ sourceEntry?: { id?: unknown }; messages?: unknown }> };
 		try {
-			projection = manager.buildSessionProjection();
+			// The host projection applies native context edits and compaction before the hook.
+			if (typeof manager.buildSessionProjection === "function") {
+				const entries = manager.buildSessionProjection().entries;
+				if (!Array.isArray(entries)) return undefined;
+				const refs: BranchEntryLike[] = [];
+				for (const entry of entries) {
+					const id = entry.sourceEntry?.id;
+					if (typeof id !== "string" || !id || !Array.isArray(entry.messages)) return undefined;
+					refs.push({ id, messages: contextHookMessages(entry.messages as LiveContextMessage[]) });
+				}
+				return refs;
+			}
+			// Pi 0.85 exposes the compaction-aware entries without a projection method.
+			const entries = manager.buildContextEntries?.();
+			if (!Array.isArray(entries)) return undefined;
+			const refs: BranchEntryLike[] = [];
+			for (const entry of entries) {
+				const id = (entry as { id?: unknown })?.id;
+				if (typeof id !== "string" || !id) return undefined;
+				const messages = sessionEntryToContextMessages(entry as never) as LiveContextMessage[];
+				refs.push({ id, messages: contextHookMessages(messages) });
+			}
+			return refs;
 		} catch {
 			return undefined;
 		}
-		if (!Array.isArray(projection?.entries)) return undefined;
-		const entries: BranchEntryLike[] = [];
-		for (const entry of projection.entries) {
-			const id = entry?.sourceEntry?.id;
-			if (typeof id !== "string" || id.length === 0) continue;
-			entries.push({ id, messages: Array.isArray(entry.messages) ? (entry.messages as LiveContextMessage[]) : [] });
-		}
-		return entries;
 	}
 
 	/**
@@ -1609,9 +1607,9 @@ function verifyCustomEntry(ctx: ExtensionContext, expected: unknown): void {
 	function contextSnapshot(ctx: ExtensionContext): CurrentContextView & { rawMessages: LiveContextMessage[] } {
 		const captured = currentContextView;
 		if (captured?.rawMessages) return { ...captured, rawMessages: captured.rawMessages };
-		const sessionRawMessages = asLiveMessages(
+		const sessionRawMessages = ledgerMessages(ctx) ?? contextHookMessages(asLiveMessages(
 			buildSessionContext(ctx.sessionManager.getEntries(), ctx.sessionManager.getLeafId()).messages,
-		);
+		));
 		const sessionProjection = state.enabled ? applyProjection(sessionRawMessages, activeCheckpoint()) : undefined;
 		const visibleRaw = selectContextVisibleMessages(sessionRawMessages);
 		const effective = selectContextVisibleMessages(
