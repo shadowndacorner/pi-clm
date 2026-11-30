@@ -19,6 +19,7 @@ import { Type } from "typebox";
 
 import { applyContextDocument, digestMessages, renderContextDocument, repairToolGroups, repairToolGroupsWithProvenance } from "./context-document.ts";
 import {
+	CONTINUITY_MESSAGE_TYPE,
 	CONTINUITY_SIZE_WARNING_TOKENS,
 	DEFAULT_RECALL_TOKENS,
 	LIVE_CONTEXT_ANNOTATION,
@@ -30,7 +31,7 @@ import {
 	createAnnotation,
 	findEntryById,
 	findSourceEntry,
-	formatContinuityMessage,
+	projectContinuity,
 	formatRecall,
 	messageFromSessionEntry,
 	reconstructLiveContextAnnotations,
@@ -135,7 +136,6 @@ const REQUEST_NOTICE_RESERVE_TOKENS = 512;
 function noticeReserveFor(limit: number): number {
 	return Math.min(REQUEST_NOTICE_RESERVE_TOKENS, Math.max(0, Math.floor(limit * 0.1)));
 }
-const CONTINUITY_MESSAGE_TYPE = "live-context-continuity";
 const EXTENSION_DIR = dirname(fileURLToPath(import.meta.url));
 
 const AnnotationParameters = Type.Object({
@@ -952,8 +952,7 @@ function verifyCustomEntry(ctx: ExtensionContext, expected: unknown, customType 
 				cleanup.inheritRepresentations(mirrorMessages, guarded.messages);
 				mirrorMessages = guarded.messages;
 			}
-			const managedContinuity = continuityMessage(ctx, mirrorMessages);
-			const finalMessages = managedContinuity ? [...mirrorMessages, managedContinuity] : mirrorMessages;
+			const finalMessages = withContinuity(ctx, mirrorMessages);
 			const estimated = fixedTokens + calibrator.apply(estimateLiveContextTokens(finalMessages));
 			if (estimated > limit) {
 				pendingDraft = undefined;
@@ -1359,8 +1358,8 @@ function verifyCustomEntry(ctx: ExtensionContext, expected: unknown, customType 
 		return budgetNoticeText(reading, tier, store?.filePath);
 	}
 
-	function continuitySizeNotice(message: LiveContextMessage | undefined): string | undefined {
-		const tokens = message ? estimateLiveContextTokens([message]) : 0;
+	function continuitySizeNotice(messages: LiveContextMessage[]): string | undefined {
+		const tokens = estimateLiveContextTokens(messages.filter(message => message.customType === CONTINUITY_MESSAGE_TYPE));
 		if (!continuitySize.observe(tokens)) return undefined;
 		return (
 			`[LIVE CONTEXT] Active pin/continuity annotations add about ${tokens} estimated tokens` +
@@ -1378,20 +1377,8 @@ function verifyCustomEntry(ctx: ExtensionContext, expected: unknown, customType 
 		);
 	}
 
-	function continuityMessage(ctx: ExtensionContext, effectiveMessages: LiveContextMessage[]): LiveContextMessage | undefined {
-		const content = formatContinuityMessage({
-			annotations,
-			entries: ctx.sessionManager.getEntries() as ContinuitySessionEntryLike[],
-			effectiveMessages,
-		});
-		if (!content) return undefined;
-		return {
-			role: "custom",
-			customType: CONTINUITY_MESSAGE_TYPE,
-			content,
-			display: false,
-			timestamp: Date.now(),
-		};
+	function withContinuity(ctx: ExtensionContext, messages: LiveContextMessage[]): LiveContextMessage[] {
+		return annotations.length ? projectContinuity(ctx.sessionManager.getBranch(), messages) : messages;
 	}
 
 	pi.on("resources_discover", () => ({
@@ -1678,8 +1665,7 @@ function verifyCustomEntry(ctx: ExtensionContext, expected: unknown, customType 
 			? selectContextVisibleMessages(sessionProjection.suffix)
 			: [];
 		const rawTokens = estimateLiveContextTokens(visibleRaw);
-		const managedContinuity = continuityMessage(ctx, effective);
-		const modelEffective = managedContinuity ? [...effective, managedContinuity] : effective;
+		const modelEffective = withContinuity(ctx, effective);
 		return {
 			rawMessageCount: sessionRawMessages.length,
 			rawMessages: [...sessionRawMessages],
@@ -1935,10 +1921,8 @@ function verifyCustomEntry(ctx: ExtensionContext, expected: unknown, customType 
 			turnBaseline = undefined;
 			pendingDraft = undefined;
 			runtimeActive = undefined;
-			const managedContinuity = continuityMessage(ctx, rawMessages);
-			const output = cleanup.withoutResolved(rawMessages);
-			if (managedContinuity) output.push(managedContinuity);
-			const sizeNotice = continuitySizeNotice(managedContinuity);
+			const output = withContinuity(ctx, cleanup.withoutResolved(rawMessages));
+			const sizeNotice = continuitySizeNotice(output);
 			if (sizeNotice) {
 				output.push({
 					role: "custom",
@@ -2209,17 +2193,14 @@ function verifyCustomEntry(ctx: ExtensionContext, expected: unknown, customType 
 		const projectionTokens = sameMessageSequence(visibleRawMessages, effectiveMessages)
 			? rawTokens
 			: estimateLiveContextTokens(effectiveMessages);
-		const managedContinuity = continuityMessage(ctx, effectiveMessages);
-		const modelEffectiveMessages = managedContinuity
-			? [...effectiveMessages, managedContinuity]
-			: effectiveMessages;
+		const modelEffectiveMessages = withContinuity(ctx, effectiveMessages);
 		currentContextView = {
 			rawMessageCount: rawMessages.length,
 			rawMessages: [...rawMessages],
 			effectiveMessages: [...modelEffectiveMessages],
 			suffixMessageCount: visibleSuffixMessages.length,
 			rawTokens,
-			effectiveTokens: managedContinuity
+			effectiveTokens: modelEffectiveMessages !== effectiveMessages
 				? estimateLiveContextTokens(modelEffectiveMessages)
 				: projectionTokens,
 			rawDigest: digestMessages(rawMessages),
@@ -2227,7 +2208,7 @@ function verifyCustomEntry(ctx: ExtensionContext, expected: unknown, customType 
 		};
 		updateStatus(ctx);
 
-		// Extension-managed continuity is appended after the editable projection so
+		// Extension-managed continuity is outside the editable projection so
 		// mirror compression cannot silently remove an active obligation or exact pin.
 		const draftForRender = pendingDraft;
 		const withReminders = draftForRender && draftForRender.baseRevision === activeRevision()
@@ -2287,7 +2268,7 @@ function verifyCustomEntry(ctx: ExtensionContext, expected: unknown, customType 
 		const output = [...modelEffectiveMessages];
 		const outcomeNotice = pendingNotice ?? (stickyNoticeRepeats > 0 && stickyNotice ? stickyNotice : undefined);
 		if (!pendingNotice && outcomeNotice && stickyNoticeRepeats > 0) stickyNoticeRepeats -= 1;
-		const sizeNotice = continuitySizeNotice(managedContinuity);
+		const sizeNotice = continuitySizeNotice(output);
 		const overflowNotice = pendingOverflowNotice;
 		let reasoningNotice: string | undefined;
 		if (freshReasoning && freshReasoning.epoch === lifecycleEpoch && settings.reasoningWarning > 0 &&
@@ -2596,17 +2577,14 @@ function verifyCustomEntry(ctx: ExtensionContext, expected: unknown, customType 
 			awaitObservationForRevision = revision;
 		}
 		if (editingMode !== "clm") {
-			const managedContinuity = continuityMessage(ctx, result.messages);
-			const modelEffectiveMessages = managedContinuity
-				? [...result.messages, managedContinuity]
-				: result.messages;
+			const modelEffectiveMessages = withContinuity(ctx, result.messages);
 			currentContextView = {
 				rawMessageCount: baseline.rawMessages.length,
 				rawMessages: [...baseline.rawMessages],
 				effectiveMessages: [...modelEffectiveMessages],
 				suffixMessageCount: 0,
 				rawTokens: estimateLiveContextTokens(selectContextVisibleMessages(baseline.rawMessages)),
-				effectiveTokens: managedContinuity
+				effectiveTokens: modelEffectiveMessages !== result.messages
 					? estimateLiveContextTokens(modelEffectiveMessages)
 					: afterTokens,
 				rawDigest: digestMessages(baseline.rawMessages),

@@ -5,7 +5,7 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { convertToLlm, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
 import { LIVE_CONTEXT_ANNOTATION, sourceContentHash } from "../continuity.ts";
 import liveContextExtension from "../index.ts";
@@ -916,6 +916,123 @@ describe("live-context extension lifecycle", () => {
 });
 
 describe("pi-clm entry point", () => {
+	test("continuity keeps all five consecutive tool-request prefixes through retry and resume", async () => {
+		const branch: any[] = [];
+		const raw: LiveContextMessage[] = [];
+		const sessionFiles: string[] = [];
+		function append(message: LiveContextMessage) {
+			branch.push({ type: "message", id: `m${branch.length}`, message });
+			raw.push(message);
+		}
+		function call(index: number) {
+			append({ ...rawConversation()[1], stopReason: "toolUse", content: [
+				{ type: "toolCall", name: "read", arguments: { path: "fixture" }, id: `t${index}` },
+			], timestamp: index * 2 + 2 });
+		}
+		function result(index: number) {
+			append({ role: "toolResult", toolName: "read", toolCallId: `t${index}`,
+				content: [{ type: "text", text: `fixture ${index}` }], timestamp: index * 2 + 3 });
+		}
+		append({ role: "user", content: "Check the fixture", timestamp: 1 });
+		call(0);
+		const note = { version: 1, id: "lc-000000000123", purpose: "cleanup-resume",
+			title: "Resume", reason: "Tidying", futureAction: "Check the checksum.", retention: "continuity",
+			source: { sessionId: "extension-test-session", entryId: "m0", revision: 0, role: "user", contentHash: sourceContentHash(raw[0]) },
+			createdAt: new Date(2).toISOString() };
+		const record = (data: typeof note & { resolvedAt?: string }) =>
+			branch.push({ type: "custom", id: `n${branch.length}`, customType: LIVE_CONTEXT_ANNOTATION, data });
+		record(note);
+		result(0);
+		async function start() {
+			const harness = createHarness(branch);
+			sessionFiles.push(harness.ctx.sessionManager.getSessionFile());
+			liveContextExtension(harness.pi, { editingMode: "clm" });
+			await emit(harness, "session_start", { reason: "resume" });
+			return harness;
+		}
+		let harness = await start();
+		const project = async (messages = raw): Promise<LiveContextMessage[]> =>
+			(await emit(harness, "context", { messages }))[0].messages;
+		const isNote = (m: LiveContextMessage) => m.customType === "live-context-continuity";
+		// Serialize every projected message in order, with a fixed model and reasoning setting.
+		const render = (rows: LiveContextMessage[]) => "deepseek|reasoning=high\n" +
+			convertToLlm(rows as Parameters<typeof convertToLlm>[0]).map(m => JSON.stringify(m) + "\n").join("");
+		try {
+			const initial = await project();
+			const anchor = initial.findIndex(isNote);
+			assert.equal(anchor, 3, "first safe boundary follows the annotation tool result");
+			let previous = render(initial);
+			const transitions = [];
+			for (let i = 1; i <= 5; i++) {
+				call(i);
+				result(i);
+				const rows = await project();
+				transitions.push([rows.filter(isNote).length, rows.findIndex(isNote), render(rows).startsWith(previous)]);
+				previous = render(rows);
+			}
+			assert.deepEqual(transitions, Array(5).fill([1, anchor, true]));
+			assert.equal(render(await project()), previous, "retry");
+			await emit(harness, "session_shutdown", {});
+			harness = await start();
+			assert.equal(render(await project()), previous, "fresh extension after resume");
+			const beforeUpdate = branch.length;
+			const rawBeforeUpdate = raw.length;
+			record({ ...note, futureAction: "Check the signature." });
+			const updated = await project();
+			assert.ok(render(updated).startsWith(previous));
+			assert.match(String(updated.at(-1)?.content), /replaces the previous guidance[\s\S]+Check the signature/);
+			call(6);
+			result(6);
+			record({ ...note, resolvedAt: new Date(20).toISOString() });
+			const resolved = await project();
+			assert.ok(render(resolved).startsWith(render(updated)));
+			assert.match(String(resolved.at(-1)?.content), /resolved/i);
+			assert.equal(render(await project()), render(resolved));
+			branch.splice(beforeUpdate);
+			raw.splice(rawBeforeUpdate);
+			await emit(harness, "session_tree", {});
+			const sibling = await project();
+			assert.ok(render(sibling).startsWith(previous));
+			assert.equal(sibling.filter(isNote).length, 1, "sibling branch has its own note state");
+
+			const summary = { role: "compactionSummary", summary: "Earlier work", timestamp: 30 };
+			branch.push({ type: "compaction", id: "compact", summary: summary.summary, firstKeptEntryId: branch.find(entry => entry.message === raw[3]).id });
+			await emit(harness, "session_shutdown", {});
+			harness = await start();
+			const retained = [summary, ...raw.slice(3)];
+			const carried = await project(retained);
+			assert.equal(carried.filter(isNote).length, 1);
+			assert.equal(carried.findIndex(isNote), 1);
+			call(7);
+			result(7);
+			const extended = await project([...retained, ...raw.slice(-2)]);
+			assert.ok(render(extended).startsWith(render(carried)));
+			await emit(harness, "session_shutdown", {});
+			harness = await start();
+			assert.equal(render(await project(structuredClone([...retained, ...raw.slice(-2)]))), render(extended));
+			const revisedNote = { ...note, futureAction: "Verify the revised fixture." };
+			record(revisedNote);
+			call(8);
+			result(8);
+			const compactAgain = async () => {
+				const summary = { role: "compactionSummary", summary: "New summary", timestamp: 99 };
+				branch.push({ type: "compaction", id: `compact-${branch.length}`, summary: summary.summary,
+					firstKeptEntryId: branch.find(entry => entry.message === raw.at(-2)).id });
+				return project([summary, ...raw.slice(-2)]);
+			};
+			const revised = (await compactAgain()).filter(isNote);
+			assert.equal(revised.length, 1);
+			assert.match(String(revised[0].content), /Verify the revised fixture/);
+			record({ ...revisedNote, resolvedAt: new Date(100).toISOString() });
+			call(9);
+			result(9);
+			assert.equal((await compactAgain()).filter(isNote).length, 0, "completed guidance stays out of the compacted prefix");
+		} finally {
+			await emit(harness, "session_shutdown", {});
+			await Promise.all(sessionFiles.map(path => rm(path, { force: true })));
+		}
+	});
+
 	test("a committed tidy preserves native thinking levels on retained assistant messages", async () => {
 		const harness = createHarness();
 		harness.ctx.sessionManager.buildSessionProjection = () => ({

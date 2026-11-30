@@ -3,6 +3,7 @@ import { randomBytes } from "node:crypto";
 import { canonicalMessage, digestMessages, renderMessage } from "./context-document.ts";
 import type { LiveContextMessage } from "./types.ts";
 
+export const CONTINUITY_MESSAGE_TYPE = "live-context-continuity";
 export const LIVE_CONTEXT_ANNOTATION = "live-context-annotation";
 export const MAX_PIN_SOURCE_TOKENS = 8_000;
 export const DEFAULT_RECALL_TOKENS = 2_000;
@@ -51,6 +52,7 @@ export interface ContinuitySessionEntryLike {
 	summary?: unknown;
 	fromId?: unknown;
 	tokensBefore?: unknown;
+	firstKeptEntryId?: unknown;
 }
 
 export interface RecallFormatResult {
@@ -300,6 +302,94 @@ export function formatContinuityMessage(options: {
 		}
 	}
 	return sections.join("\n");
+}
+
+function retainedBoundaries(entries: ContinuitySessionEntryLike[], messages: LiveContextMessage[]) {
+	// The host can clone messages and CLM can shorten their bodies. The role,
+	// timestamp and call ID survive those transformations. Disambiguate collisions
+	// by object identity or exact content before falling back to occurrence order.
+	const key = (message: LiveContextMessage) => JSON.stringify([message.role, message.timestamp, message.toolCallId]);
+	const byKey = new Map<string, Array<{ rank: number; message: LiveContextMessage }>>();
+	for (const [rank, entry] of entries.entries()) {
+		const message = messageFromSessionEntry(entry);
+		if (!message) continue;
+		const k = key(message);
+		const group = byKey.get(k) ?? [];
+		group.push({ rank, message });
+		byKey.set(k, group);
+	}
+	const boundaries = new Map<number, number>();
+	let carryBoundary = 0;
+	let compactedBefore = -1;
+	for (const [index, message] of messages.entries()) {
+		if (message.role === "compactionSummary") {
+			carryBoundary = index + 1;
+			const compact = entries.slice().reverse().find(entry => entry.type === "compaction" && entry.summary === message.summary);
+			if (compact?.firstKeptEntryId) compactedBefore = entries.findIndex(entry => entry.id === compact.firstKeptEntryId);
+			continue;
+		}
+		const group = byKey.get(key(message));
+		if (!group?.length) continue;
+		let match = 0;
+		if (group.length > 1) {
+			match = group.findIndex(row => row.message === message);
+			if (match < 0) match = group.findIndex(row => canonicalMessage(row.message) === canonicalMessage(message));
+		}
+		const [row] = group.splice(Math.max(0, match), 1);
+		boundaries.set(row.rank, index + 1);
+	}
+
+	return { boundaries, carryBoundary, compactedBefore };
+}
+
+/** Replay durable annotation snapshots at conversation boundaries on this branch. */
+export function projectContinuity(
+	entries: ContinuitySessionEntryLike[],
+	messages: LiveContextMessage[],
+): LiveContextMessage[] {
+	const events = entries.flatMap((entry, rank) =>
+		entry.type === "custom" && entry.customType === LIVE_CONTEXT_ANNOTATION && isLiveContextAnnotation(entry.data)
+			? [{ rank, note: entry.data }] : []);
+	if (!events.length) return messages;
+
+	const { boundaries, carryBoundary, compactedBefore } = retainedBoundaries(entries, messages);
+	const latest = new Map(events.map(event => [event.note.id, event]));
+	const carried = new Map(events.filter(event => event.rank < compactedBefore).map(event => [event.note.id, event]));
+	const gaps = new Map<number, LiveContextMessage[]>();
+	const lastText = new Map<string, string>();
+	let boundary = carryBoundary;
+	let scanned = 0;
+	for (const event of events) {
+		const { rank, note } = event;
+		while (scanned < rank) boundary = Math.max(boundary, boundaries.get(scanned++) ?? 0);
+		if (rank < compactedBefore && (carried.get(note.id) !== event || note.resolvedAt)) continue;
+		// Only the current pin may restore an exact source into the projection.
+		if (note.retention === "pin" && latest.get(note.id) !== event) continue;
+		const active = !note.resolvedAt && note.retention !== "archive";
+		if (!active && !lastText.has(note.id) && !(note.retention === "pin" && note.resolvedAt)) continue;
+		const body = active ? formatContinuityMessage({ annotations: [note], entries, effectiveMessages: messages })! :
+			`[LIVE CONTEXT CONTINUITY] [${note.id}] ${note.resolvedAt ? "resolved" : "archived"}. The previous guidance for this annotation is no longer active.${note.resolution ? " " + compactLine(note.resolution, 400) : ""}`;
+		if (body === lastText.get(note.id)) continue;
+		const content = active && lastText.has(note.id)
+			? `[LIVE CONTEXT UPDATE] This replaces the previous guidance for ${note.id}.\n${body}`
+			: body;
+		lastText.set(note.id, body);
+		let gap = boundary;
+		while (messages[gap]?.role === "toolResult") gap++;
+		const batch = gaps.get(gap) ?? [];
+		batch.push({
+			role: "custom", customType: CONTINUITY_MESSAGE_TYPE, content, display: false,
+			timestamp: timestampFromEntry(entries[rank]),
+		});
+		gaps.set(gap, batch);
+	}
+	if (!gaps.size) return messages;
+	const projected: LiveContextMessage[] = [];
+	for (let i = 0; i <= messages.length; i++) {
+		for (const note of gaps.get(i) ?? []) projected.push(note);
+		if (i < messages.length) projected.push(messages[i]);
+	}
+	return projected;
 }
 
 export function formatRecall(options: {
