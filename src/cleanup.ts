@@ -54,8 +54,33 @@ function visibleTextSize(content: unknown): number {
 
 /** References are assigned by the verified Pi ledger, with separate IDs even for byte-identical messages. */
 export class CleanupWarnings {
-	private readonly warnings = new WeakMap<LiveContextMessage, Warning>();
+	private warnings = new WeakMap<LiveContextMessage, Warning>();
 	readonly resolved = new Set<string>();
+
+	private readonly historicalDeliveries = new Set<string>();
+	private readonly announced = new Map<string, Set<string>>();
+
+	restore(branch: readonly { type?: string; id?: string; customType?: string; details?: unknown; data?: unknown }[]): void {
+		this.warnings = new WeakMap();
+		this.historicalDeliveries.clear();
+		this.announced.clear();
+		this.resolved.clear();
+		for (const entry of branch) {
+			if (entry.type === "custom_message" && entry.id) {
+				this.historicalDeliveries.add(entry.id);
+				const ref = (entry.details as Partial<Reminder> | undefined)?.ref;
+				if (entry.customType === CLEANUP_REMINDER && typeof ref === "string") {
+					const target = ref.slice("warn-".length, ref.lastIndexOf("-"));
+					const refs = this.announced.get(target) ?? new Set<string>();
+					refs.add(ref);
+					this.announced.set(target, refs);
+				}
+			}
+			if (entry.type === "custom" && entry.customType === CLEANUP_RESOLVED && Array.isArray(entry.data)) {
+				for (const ref of entry.data) if (typeof ref === "string") this.resolved.add(ref);
+			}
+		}
+	}
 
 	bind(raw: LiveContextMessage[], entries: BranchEntryLike[], deliveryThreshold?: number): void {
 		const outstanding = new Set(raw.map(reminder).filter(item => item !== undefined).map(item => item.ref));
@@ -67,8 +92,13 @@ export class CleanupWarnings {
 				let label: string;
 				if (entry.type === "custom_message" && source.role === "custom") {
 					if (typeof source.customType !== "string" || managedDeliveries.has(source.customType)) continue;
-					if (deliveryThreshold === undefined || visibleTextSize(source.content) <= deliveryThreshold) {
-						if (!outstanding.size || !outstanding.has(`warn-${entry.id}-${digestMessages([source]).slice(0, 12)}`)) continue;
+					const historical = this.historicalDeliveries.has(entry.id);
+					const prior = this.announced.get(entry.id);
+					if (historical && !prior) continue;
+					if (historical || deliveryThreshold === undefined || visibleTextSize(source.content) <= deliveryThreshold) {
+						if (!outstanding.size && !prior) continue;
+						const ref = `warn-${entry.id}-${digestMessages([source]).slice(0, 12)}`;
+						if (!outstanding.has(ref) && !prior?.has(ref)) continue;
 					}
 					label = "extension message";
 				} else {

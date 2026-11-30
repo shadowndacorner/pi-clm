@@ -342,20 +342,50 @@ function retainedBoundaries(entries: ContinuitySessionEntryLike[], messages: Liv
 	return { boundaries, carryBoundary, compactedBefore };
 }
 
+export interface CommitConfirmation {
+	afterEntryId: string | null;
+	fallbackGap: number;
+	message: LiveContextMessage;
+}
+
 /** Replay durable annotation snapshots at conversation boundaries on this branch. */
 export function projectContinuity(
 	entries: ContinuitySessionEntryLike[],
 	messages: LiveContextMessage[],
+	confirmations: readonly CommitConfirmation[] = [],
 ): LiveContextMessage[] {
 	const events = entries.flatMap((entry, rank) =>
 		entry.type === "custom" && entry.customType === LIVE_CONTEXT_ANNOTATION && isLiveContextAnnotation(entry.data)
 			? [{ rank, note: entry.data }] : []);
-	if (!events.length) return messages;
+	if (!events.length && !confirmations.length) return messages;
 
 	const { boundaries, carryBoundary, compactedBefore } = retainedBoundaries(entries, messages);
 	const latest = new Map(events.map(event => [event.note.id, event]));
 	const carried = new Map(events.filter(event => event.rank < compactedBefore).map(event => [event.note.id, event]));
-	const gaps = new Map<number, LiveContextMessage[]>();
+	const gaps = new Map<number, Array<{ rank: number; message: LiveContextMessage }>>();
+	function insert(gap: number, rank: number, message: LiveContextMessage) {
+		while (messages[gap]?.role === "toolResult") gap++;
+		const batch = gaps.get(gap) ?? [];
+		batch.push({ rank, message });
+		gaps.set(gap, batch);
+	}
+	// A draft can add blocks with no durable source. Anchor after those too by
+	// looking for the first surviving message strictly after the activation leaf.
+	if (confirmations.length) {
+		const anchors = new Map<string, { rank: number; gap: number }>();
+		let gap = messages.length;
+		for (let rank = entries.length - 1; rank >= 0; rank--) {
+			const id = entries[rank].id;
+			if (id) anchors.set(id, { rank, gap });
+			const end = boundaries.get(rank);
+			if (end !== undefined) gap = Math.min(gap, end - 1);
+		}
+		for (const confirmation of confirmations) {
+			const anchor = confirmation.afterEntryId && anchors.get(confirmation.afterEntryId);
+			if (anchor) insert(anchor.gap, anchor.rank + 0.5, confirmation.message);
+			else insert(Math.min(confirmation.fallbackGap, messages.length), entries.length, confirmation.message);
+		}
+	}
 	const lastText = new Map<string, string>();
 	let boundary = carryBoundary;
 	let scanned = 0;
@@ -374,19 +404,15 @@ export function projectContinuity(
 			? `[LIVE CONTEXT UPDATE] This replaces the previous guidance for ${note.id}.\n${body}`
 			: body;
 		lastText.set(note.id, body);
-		let gap = boundary;
-		while (messages[gap]?.role === "toolResult") gap++;
-		const batch = gaps.get(gap) ?? [];
-		batch.push({
+		insert(boundary, rank, {
 			role: "custom", customType: CONTINUITY_MESSAGE_TYPE, content, display: false,
 			timestamp: timestampFromEntry(entries[rank]),
 		});
-		gaps.set(gap, batch);
 	}
 	if (!gaps.size) return messages;
 	const projected: LiveContextMessage[] = [];
 	for (let i = 0; i <= messages.length; i++) {
-		for (const note of gaps.get(i) ?? []) projected.push(note);
+		for (const event of gaps.get(i)?.sort((a, b) => a.rank - b.rank) ?? []) projected.push(event.message);
 		if (i < messages.length) projected.push(messages[i]);
 	}
 	return projected;

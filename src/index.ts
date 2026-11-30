@@ -39,6 +39,7 @@ import {
 	sourceContentHash,
 	validateAnnotationSource,
 	type ContinuitySessionEntryLike,
+	type CommitConfirmation,
 	type LiveContextAnnotation,
 	type LiveContextRetention,
 } from "./continuity.ts";
@@ -353,6 +354,7 @@ function policyDigest(): string {
 	}
 	let pendingDraft: PendingDraft | undefined;
 	interface RuntimeActive {
+		confirmations?: CommitConfirmation[];
 		revision: number;
 		checkpoint: ProjectionCheckpoint;
 		activatedAt: string;
@@ -1016,6 +1018,11 @@ function verifyCustomEntry(ctx: ExtensionContext, expected: unknown, customType 
 		pendingDraft = undefined;
 		runtimeActive = {
 			revision: draft.generation,
+			confirmations: [...(runtimeActive?.confirmations ?? []), {
+				afterEntryId: phaseLeaf,
+				fallbackGap: mirrorMessages.length,
+				message: { role: "custom", customType: NOTICE_TYPE, content: `[LIVE CONTEXT] ${commitNotice}`, display: false, timestamp: Date.now() },
+			}],
 			checkpoint: draft.checkpoint,
 			activatedAt: draft.createdAt,
 			sessionId: draft.sessionId,
@@ -1026,7 +1033,8 @@ function verifyCustomEntry(ctx: ExtensionContext, expected: unknown, customType 
 		};
 		awaitObservationForRevision = draft.generation;
 		lastBudgetReading = undefined;
-		queueOutcomeNotice(commitNotice);
+		pendingNotice = stickyNotice = undefined;
+		stickyNoticeRepeats = 0;
 		return "committed";
 	}
 
@@ -1156,12 +1164,7 @@ function verifyCustomEntry(ctx: ExtensionContext, expected: unknown, customType 
 		annotations = reconstructLiveContextAnnotations(branch);
 		warnedToolCalls.clear();
 		freshReasoning = undefined;
-		cleanup.resolved.clear();
-		for (const entry of branch) {
-			if (entry.type === "custom" && entry.customType === CLEANUP_RESOLVED && Array.isArray(entry.data)) {
-				for (const ref of entry.data) if (typeof ref === "string") cleanup.resolved.add(ref);
-			}
-		}
+		cleanup.restore(branch);
 		restoreSettings(branch);
 		turnBaseline = undefined;
 		pendingDraft = undefined;
@@ -1400,7 +1403,9 @@ function verifyCustomEntry(ctx: ExtensionContext, expected: unknown, customType 
 	}
 
 	function withContinuity(ctx: ExtensionContext, messages: LiveContextMessage[]): LiveContextMessage[] {
-		return annotations.length ? projectContinuity(ctx.sessionManager.getBranch(), messages) : messages;
+		return annotations.length || runtimeActive?.confirmations?.length
+			? projectContinuity(ctx.sessionManager.getBranch(), messages, runtimeActive?.confirmations)
+			: messages;
 	}
 
 	pi.on("resources_discover", () => ({

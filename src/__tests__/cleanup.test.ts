@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { CleanupWarnings, CLEANUP_REMINDER, TOOL_TIDY_GUIDANCE } from "../cleanup.ts";
+import { CleanupWarnings, CLEANUP_REMINDER, CLEANUP_RESOLVED, TOOL_TIDY_GUIDANCE } from "../cleanup.ts";
 import { applyContextDocument, renderContextDocument } from "../context-document.ts";
 import type { LiveContextMessage } from "../types.ts";
 
@@ -102,4 +102,25 @@ test("extension warnings count only visible text on a durable custom message", (
 	restored.bind(cloned, entries);
 	assert.equal(restored.blockId(cloned[0]), warnings.blockId(large), "retain an announced warning across resume and setting changes");
 	assert.equal(round(restored, cloned, 5).length, 1);
+});
+
+test("resume warns only new deliveries and continues durable unresolved warnings on this branch", () => {
+	const warnings = new CleanupWarnings();
+	const entries = ["old", "active", "resolved", "new"].map(id => ({
+		type: "custom_message", id, messages: [{ role: "custom", customType: "fixture", content: "12345" }],
+	}));
+	const messages = entries.flatMap(entry => entry.messages);
+	warnings.bind(messages, entries, 4);
+	const [, active, resolved] = round(warnings, messages, 1);
+	const history = entries.slice(0, 3);
+	warnings.restore([...history,
+		{ type: "custom_message", id: "reminder", customType: CLEANUP_REMINDER, details: active.details },
+		{ type: "custom_message", id: "reminder2", customType: CLEANUP_REMINDER, details: resolved.details },
+		{ type: "custom", customType: CLEANUP_RESOLVED, data: [warnings.blockId(messages[2])] },
+	]);
+	warnings.bind(messages, entries, 4);
+	assert.deepEqual(messages.map(warnings.blockId).map(Boolean), [false, true, false, true]);
+	warnings.restore(entries);
+	warnings.bind(messages, entries, 4);
+	assert.deepEqual(round(warnings, messages, 5), []);
 });

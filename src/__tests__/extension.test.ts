@@ -2061,8 +2061,22 @@ describe("pi-clm lease and durability boundaries", () => {
 			const announced = { ...notices[0], role: "custom", timestamp: 6 };
 			append(announced);
 			const [next] = await emit(harness, "context", { messages: [...ledger] });
-			const previousPrefix = projected.messages.filter((m: LiveContextMessage) => m.customType !== "live-context-notice");
-			assert.deepEqual(next.messages.slice(0, previousPrefix.length), previousPrefix);
+			assert.deepEqual(next.messages.slice(0, projected.messages.length), projected.messages);
+			let previous = next.messages;
+			for (let i = 0; i < 3; i++) {
+				const id = `read-${i}`;
+				append({ ...assistant, timestamp: 7 + i * 2, stopReason: "toolUse",
+					content: [{ type: "toolCall", id, name: "read", arguments: {} }] });
+				append({ role: "toolResult", toolCallId: id, toolName: "read", timestamp: 8 + i * 2,
+					content: [{ type: "text", text: "small" }] });
+				const [rendered] = await emit(harness, "context", { messages: [...ledger] });
+				assert.deepEqual(rendered.messages.slice(0, previous.length), previous);
+				assert.equal(rendered.messages.filter((m: LiveContextMessage) =>
+					m.customType === "live-context-notice" && String(m.content).includes("Committed revision")).length, 1);
+				previous = rendered.messages;
+			}
+			const [retry] = await emit(harness, "context", { messages: [...ledger] });
+			assert.deepEqual(retry.messages, previous);
 			assert.equal(next.messages.filter((m: LiveContextMessage) => m.content === delivery.content).length, 1);
 			assert.equal(next.messages.filter((m: LiveContextMessage) => m.content === announced.content).length, 1);
 		} finally { await emit(harness, "session_shutdown", {}); }
