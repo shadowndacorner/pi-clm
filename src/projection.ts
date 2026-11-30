@@ -211,6 +211,7 @@ export function recoverProjectionFromRetryErrors(
 
 /** A session entry as the live branch presents it: stable id plus the messages it contributes. */
 export interface BranchEntryLike {
+	type?: string;
 	id: string;
 	messages: LiveContextMessage[];
 }

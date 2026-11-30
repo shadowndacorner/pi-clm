@@ -40,21 +40,45 @@ function hasPreviousToolWarning(source: LiveContextMessage): boolean {
 	return trailer === prefix + TOOL_TIDY_GUIDANCE || trailer === prefix + EARLIER_TOOL_GUIDANCE;
 }
 
+// These CLM messages describe the projection itself and must never create new reminders.
+const managedDeliveries = new Set([
+	CLEANUP_REMINDER, "live-context-continuity", "live-context-notice", "live-context-projection",
+	"clm:terminal-incomplete", "clm:terminal-orphan-result", "clm:terminal-duplicate-result", "clm:terminal-duplicate-group",
+]);
+
+function visibleTextSize(content: unknown): number {
+	if (typeof content === "string") return content.length;
+	if (!Array.isArray(content)) return 0;
+	return content.reduce((sum, part) => sum + (part?.type === "text" && typeof part.text === "string" ? part.text.length : 0), 0);
+}
+
 /** References are assigned by the verified Pi ledger, with separate IDs even for byte-identical messages. */
 export class CleanupWarnings {
 	private readonly warnings = new WeakMap<LiveContextMessage, Warning>();
 	readonly resolved = new Set<string>();
 
-	bind(raw: LiveContextMessage[], entries: BranchEntryLike[]): void {
+	bind(raw: LiveContextMessage[], entries: BranchEntryLike[], deliveryThreshold?: number): void {
+		const outstanding = new Set(raw.map(reminder).filter(item => item !== undefined).map(item => item.ref));
 		let index = 0;
 		for (const entry of entries) {
 			for (let offset = 0; offset < entry.messages.length; offset++) {
 				const source = raw[index++];
-				if (!source || (source.role !== "assistant" && source.role !== "toolResult")) continue;
-				if (source.clmCleanupWarning !== true && !hasPreviousToolWarning(source)) continue;
+				if (!source) continue;
+				let label: string;
+				if (entry.type === "custom_message" && source.role === "custom") {
+					if (typeof source.customType !== "string" || managedDeliveries.has(source.customType)) continue;
+					if (deliveryThreshold === undefined || visibleTextSize(source.content) <= deliveryThreshold) {
+						if (!outstanding.size || !outstanding.has(`warn-${entry.id}-${digestMessages([source]).slice(0, 12)}`)) continue;
+					}
+					label = "extension message";
+				} else {
+					if (source.role !== "assistant" && source.role !== "toolResult") continue;
+					if (source.clmCleanupWarning !== true && !hasPreviousToolWarning(source)) continue;
+					label = source.role === "assistant" ? "reasoning" : `${source.toolName} result`;
+				}
 				const ref = `warn-${entry.id}-${digestMessages([source]).slice(0, 12)}`;
 				if (this.resolved.has(ref)) continue;
-				this.warnings.set(source, { ref, label: source.role === "assistant" ? "reasoning" : `${source.toolName} result` });
+				this.warnings.set(source, { ref, label });
 			}
 		}
 	}

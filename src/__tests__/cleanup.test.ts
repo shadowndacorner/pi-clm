@@ -86,3 +86,20 @@ test("pure reordering before a reminder keeps it, deleting its target resolves i
 		assert.equal(result.messages.filter(m => m.customType === CLEANUP_REMINDER).length, drop ? 1 : 2);
 	}
 });
+
+test("extension warnings count only visible text on a durable custom message", () => {
+	const warnings = new CleanupWarnings();
+	const meta = { role: "custom", customType: "fixture", display: false, details: "large".repeat(100) };
+	const large = { ...meta, content: [{ type: "text", text: "123" }, { type: "text", text: "45" }] };
+	const messages = [large, { ...meta, content: "1234" }, { ...meta, content: [{ type: "image", data: "base64".repeat(100) }] },
+		{ ...large, customType: CLEANUP_REMINDER }, { ...large, role: "user" }, { ...large }];
+	const entries = messages.map((m, i) => ({ id: String(i), type: i === 5 ? "message" : "custom_message", messages: [m] }));
+	warnings.bind(messages, entries, 4);
+	assert.deepEqual(messages.map(warnings.blockId).map(Boolean), [true, false, false, false, false, false]);
+	const notes = round(warnings, messages, 1);
+	const restored = new CleanupWarnings();
+	const cloned = structuredClone([...messages, ...notes]);
+	restored.bind(cloned, entries);
+	assert.equal(restored.blockId(cloned[0]), warnings.blockId(large), "retain an announced warning across resume and setting changes");
+	assert.equal(round(restored, cloned, 5).length, 1);
+});

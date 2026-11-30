@@ -40,7 +40,13 @@ CLM appends a size estimate when a tool result arrives and warns when the result
 10,000 text characters. The model can extract the useful evidence and tidy that result
 while it is recent. CLM calibrates its estimates against provider usage on later requests.
 
-Once the model has had a turn to use a warned tool result or completed reasoning block,
+In warning mode the same character threshold applies to text in model-visible Pi
+extension messages. Extension bookkeeping, attached metadata, and CLM’s own notices
+do not count. When work arrives on the same branch during a tidy, CLM preserves the
+incoming messages in order after the edited prefix and checks the updated request
+against the budget before activating the draft.
+
+Once the model has had a turn to use a warned tool result, extension message, or completed reasoning block,
 CLM appends a reminder with its mirror block ID. Every four completed turns it repeats
 all outstanding reminders. Each reminder stays in its original position until a successful
 commit edits or removes its block. A failed commit leaves the reminders available for retry.

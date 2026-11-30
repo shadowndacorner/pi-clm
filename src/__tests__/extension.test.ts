@@ -1995,6 +1995,79 @@ describe("pi-clm entry point", () => {
 });
 
 describe("pi-clm lease and durability boundaries", () => {
+	test("work arriving during edit, queue, publication and refresh survives exactly once in ledger order", async (t) => {
+		const raw = rawConversation();
+		const harness = createHarness([{ id: "initial", parentId: null, type: "message", message: raw[1] }]);
+		const ledger = [...raw];
+		harness.autoLedger = false;
+		harness.ctx.sessionManager.getLeafId = () => harness.branch.at(-1)?.id;
+		harness.ctx.sessionManager.buildSessionProjection = () => ({
+			entries: ledger.map((message, index) => ({
+				sourceEntry: { id: String(index), type: message.role === "custom" ? "custom_message" : "message" },
+				messages: [message],
+			})),
+		});
+		function append(message: LiveContextMessage) {
+			const id = String(ledger.length);
+			const parentId = harness.ctx.sessionManager.getLeafId();
+			const type = message.role === "custom" ? "custom_message" : "message";
+			harness.branch.push({ id, parentId, type, message, customType: message.customType });
+			ledger.push(message);
+		}
+		const delivery = { role: "custom", customType: "fixture-report", display: false, content: "evidence ".repeat(1400), timestamp: 3 };
+		const incoming = (content: string) => ({ role: "user", content });
+		liveContextExtension(harness.pi, { editingMode: "clm" });
+		const notices: any[] = [];
+		harness.pi.sendMessage = (message) => { notices.push(message); };
+		await emit(harness, "session_start", {});
+		try {
+			await emit(harness, "context", { messages: [...ledger] });
+			const [prompt] = await emit(harness, "before_agent_start", { systemPrompt: "base" });
+			const path = prompt.systemPrompt.match(/mirrored at `([^`]+)`/)[1];
+			await writeFile(path, compactSecondTurn(await readFile(path, "utf8")));
+			append(delivery);
+			const assistant = { ...raw[1], timestamp: 4, content: [{ type: "text", text: "Finished the edit" }] };
+			append(assistant);
+			await emit(harness, "turn_end", { message: assistant, toolResults: [] });
+
+			const read = MirrorStore.prototype.read;
+			const readMock = t.mock.method(MirrorStore.prototype, "read", function (this: MirrorStore) {
+				append(incoming("Work during queue validation"));
+				return read.call(this);
+			});
+			const commit = harness.tools.get("live_context_commit");
+			assert.ok((await commit.execute("commit", {}, undefined, undefined, harness.ctx)).details.queued);
+			readMock.mock.restore();
+
+			const write = MirrorStore.prototype.write;
+			let writes = 0;
+			t.mock.method(MirrorStore.prototype, "write", async function (this: MirrorStore, ...args: Parameters<typeof write>) {
+				writes++;
+				if (writes === 1) append(incoming("Work before commit rename"));
+				await write.apply(this, args);
+				if (writes === 2) append(incoming("Work after commit rename"));
+				if (writes === 4) append(incoming("Work during mirror refresh"));
+			});
+			const [projected] = await emit(harness, "context", { messages: [...ledger] });
+			assert.match(JSON.stringify(projected.messages[1]), /Investigation complete/);
+			assert.deepEqual(projected.messages.filter((m: LiveContextMessage) => m.customType !== "live-context-notice"),
+				[raw[0], projected.messages[1], ...ledger.slice(2)]);
+			assert.equal(writes, 5);
+			const mirror = await readFile(path, "utf8");
+			assert.match(mirror, /id=warn-2-[a-f0-9]+/);
+			assert.match(mirror, /Work during mirror refresh/);
+			await emit(harness, "turn_end", { message: assistant, toolResults: [] });
+			assert.equal(notices.length, 1);
+			const announced = { ...notices[0], role: "custom", timestamp: 6 };
+			append(announced);
+			const [next] = await emit(harness, "context", { messages: [...ledger] });
+			const previousPrefix = projected.messages.filter((m: LiveContextMessage) => m.customType !== "live-context-notice");
+			assert.deepEqual(next.messages.slice(0, previousPrefix.length), previousPrefix);
+			assert.equal(next.messages.filter((m: LiveContextMessage) => m.content === delivery.content).length, 1);
+			assert.equal(next.messages.filter((m: LiveContextMessage) => m.content === announced.content).length, 1);
+		} finally { await emit(harness, "session_shutdown", {}); }
+	});
+
 	test("watch metadata arriving during mirror refresh preserves a committed block and its ID", async (t) => {
 		const raw = rawConversation();
 		const harness = createHarness([{ type: "message", id: "anchor", parentId: null, message: raw[1] }]);
@@ -2013,7 +2086,7 @@ describe("pi-clm lease and durability boundaries", () => {
 			assert.match(trimmed, /Investigation complete/);
 			const write = MirrorStore.prototype.write;
 			t.mock.method(MirrorStore.prototype, "write", function (this: MirrorStore, ...args: Parameters<typeof write>) {
-				harness.pi.appendEntry("chatswarm-watch-v1", { stopped: true });
+				harness.pi.appendEntry("fixture-progress", { stopped: true });
 				return write.apply(this, args);
 			});
 			const [next] = await emit(harness, "context", { messages: raw });
@@ -2073,7 +2146,7 @@ describe("pi-clm lease and durability boundaries", () => {
 });
 
 describe("CLM queue validation and lease fail-closed", () => {
-	test("commit refusal restores the active mirror and a same-branch ChatSwarm delivery preserves the next draft", async () => {
+	test("commit refusal restores the active mirror and a same-branch extension delivery preserves the next draft", async () => {
 		const harness = createHarness([{ id: "edit-result", type: "message", parentId: null, message: rawConversation().at(-1) }]);
 		harness.ctx.sessionManager.getLeafId = () => harness.branch.at(-1)?.id;
 		clmExtension(harness.pi);
@@ -2096,7 +2169,7 @@ describe("CLM queue validation and lease fail-closed", () => {
 			assert.doesNotMatch(await readFile(path, "utf8"), /Investigation complete/);
 			await writeFile(path, compactSecondTurn(await readFile(path, "utf8")));
 			await emit(harness, "turn_end", { message: {}, toolResults: [] });
-			const delivery = { role: "custom", customType: "chatswarm-result-v1", content: "Review finished", display: false, timestamp: 3 };
+			const delivery = { role: "custom", customType: "fixture-delivery", content: "Review finished", display: false, timestamp: 3 };
 			harness.branch.push({ type: "custom_message", id: "delivery", parentId: "edit-result", customType: delivery.customType,
 				content: delivery.content, display: false, timestamp: new Date(3).toISOString() });
 			harness.branch.push({ id: "commit-call", type: "message", parentId: "delivery", message: call });

@@ -42,7 +42,7 @@ import {
 	type LiveContextAnnotation,
 	type LiveContextRetention,
 } from "./continuity.ts";
-import { CleanupWarnings, CLEANUP_REMINDER, CLEANUP_RESOLVED, TOOL_TIDY_GUIDANCE, reminder } from "./cleanup.ts";
+import { CleanupWarnings, CLEANUP_RESOLVED, TOOL_TIDY_GUIDANCE, reminder } from "./cleanup.ts";
 import { MirrorStore } from "./mirror-store.ts";
 import { installedForSteeringSync } from "./icl/skills-registry.ts";
 import { attachSubagentsAdapter } from "./icl/subagents-adapter.ts";
@@ -126,6 +126,7 @@ import {
 } from "./viewer.ts";
 
 const STATUS_KEY = "live-context";
+const CLM_STATE_ENTRIES = new Set([LIVE_CONTEXT_STATE, LIVE_CONTEXT_ANNOTATION, CLM_SETTINGS_ENTRY, CLEANUP_RESOLVED]);
 const NOTICE_TYPE = "live-context-notice";
 /** Conservative token allowance for notices emitted after a CLM commit. */
 const COMMIT_NOTICE_MARGIN_TOKENS = 256;
@@ -867,22 +868,32 @@ function verifyCustomEntry(ctx: ExtensionContext, expected: unknown, customType 
 		for (let i = anchorIndex + 1; i < branch.length; i++) {
 			const entry = branch[i];
 			if (entry.parentId !== branch[i - 1].id) return false;
-			// ChatSwarm persists watch bookkeeping separately from its model-visible result.
-			if (entry.type === "custom" && entry.customType === "chatswarm-watch-v1") continue;
+			// Foreign bookkeeping has no provider message. CLM state changes invalidate the lease.
+			if (entry.type === "custom" && !CLM_STATE_ENTRIES.has(entry.customType)) continue;
 			if (phase === "publishing") return false;
-			if (entry.type !== "message" && !(entry.type === "custom_message" && (entry.customType === CLEANUP_REMINDER || entry.customType === "chatswarm-result-v1"))) return false;
+			if (entry.type === "custom_message") continue;
+			if (entry.type !== "message") return false;
 		}
 		return true;
 	}
 
+	/** Re-render a concurrently delivered suffix only after proving that the input prefix is intact. */
+	function deliveredLedger(ctx: ExtensionContext, raw: LiveContextMessage[], leaf: string | null): LiveContextMessage[] | undefined {
+		const tip = ctx.sessionManager.getLeafId() ?? null;
+		if (leaf === tip || !isBranchContinuation(ctx, leaf, tip, "between-tools")) return undefined;
+		const ledger = ledgerMessages(ctx);
+		if (!ledger || ledger.length <= raw.length || digestMessages(ledger.slice(0, raw.length)) !== digestMessages(raw)) return undefined;
+		return ledger;
+	}
+
 	/** True only when the draft, store, session, lifecycle, policy and active revision still match. */
-	function draftLeaseValid(ctx: ExtensionContext, draft: PendingDraft, activeStore: MirrorStore, phaseLeaf: string | null): boolean {
+	function draftLeaseValid(ctx: ExtensionContext, draft: PendingDraft, activeStore: MirrorStore, phaseLeaf: string | null, phase: "publishing" | "between-tools" = "publishing"): boolean {
 		return pendingDraft === draft &&
 			store === activeStore &&
 			state.enabled &&
 			lifecycleEpoch === draft.lifecycleEpoch &&
 			ctx.sessionManager.getSessionId() === draft.sessionId &&
-			isBranchContinuation(ctx, phaseLeaf, ctx.sessionManager.getLeafId() ?? null, "publishing") &&
+			isBranchContinuation(ctx, phaseLeaf, ctx.sessionManager.getLeafId() ?? null, phase) &&
 			policyEpoch === draft.policyEpoch &&
 			policyDigest() === draft.settingsDigest &&
 			draft.baseRevision === activeRevision();
@@ -895,7 +906,7 @@ function verifyCustomEntry(ctx: ExtensionContext, expected: unknown, customType 
 	 * the draft's own store generation and lease, and the lease is rechecked before the
 	 * visible rename, so rejected/old-branch bytes never become visible.
 	 */
-	async function commitPendingDraft(ctx: ExtensionContext, rawMessages: LiveContextMessage[]): Promise<"none" | "committed" | "aborted"> {
+	async function commitPendingDraft(ctx: ExtensionContext, rawMessages: LiveContextMessage[]): Promise<"none" | "committed" | "aborted" | "retry"> {
 		if (!pendingDraft || !pendingDraft.queued || quarantined !== undefined) return "none";
 		const draft = pendingDraft;
 		if (!store) {
@@ -972,15 +983,22 @@ function verifyCustomEntry(ctx: ExtensionContext, expected: unknown, customType 
 			documentSeed: `${ctx.sessionManager.getSessionId()}:${draft.checkpoint.sourceDigest}`,
 		});
 		try {
-			await activeStore.write(snapshot.text, draft.storeGeneration, () => draftLeaseValid(ctx, draft, activeStore, phaseLeaf));
+			await activeStore.write(snapshot.text, draft.storeGeneration, () => draftLeaseValid(ctx, draft, activeStore, phaseLeaf) && rawLedgerMatches(ctx, rawMessages));
 		} catch (error) {
+			if (activeStore.currentGeneration() === draft.storeGeneration &&
+				draftLeaseValid(ctx, draft, activeStore, phaseLeaf, "between-tools") && deliveredLedger(ctx, rawMessages, phaseLeaf)) return "retry";
 			pendingDraft = undefined;
 			queueOutcomeNotice(`Queued draft publication failed: ${error instanceof Error ? error.message : String(error)}`);
 			return "aborted";
 		}
 		// The await is a lease boundary: tree navigation, off/reset, store replacement, or a
 		// newer draft can happen while publication is in flight. Recheck before activation.
-		if (!draftLeaseValid(ctx, draft, activeStore, phaseLeaf)) {
+		if (!draftLeaseValid(ctx, draft, activeStore, phaseLeaf) || !rawLedgerMatches(ctx, rawMessages)) {
+			if (activeStore.currentGeneration() === draft.storeGeneration + 1 &&
+				draftLeaseValid(ctx, draft, activeStore, phaseLeaf, "between-tools") && deliveredLedger(ctx, rawMessages, phaseLeaf)) {
+				draft.storeGeneration = activeStore.currentGeneration();
+				return "retry";
+			}
 			pendingDraft = undefined;
 			queueOutcomeNotice("Queued draft was discarded because its lease changed during publication.");
 			return "aborted";
@@ -1002,7 +1020,7 @@ function verifyCustomEntry(ctx: ExtensionContext, expected: unknown, customType 
 			activatedAt: draft.createdAt,
 			sessionId: draft.sessionId,
 			lifecycleEpoch: draft.lifecycleEpoch,
-			leafId: phaseLeaf,
+			leafId: ctx.sessionManager.getLeafId() ?? null,
 			policyEpoch: draft.policyEpoch,
 			settingsDigest: draft.settingsDigest,
 		};
@@ -1037,7 +1055,7 @@ function verifyCustomEntry(ctx: ExtensionContext, expected: unknown, customType 
 		}
 		// The read awaits, so revalidate the exact draft, store, branch, lifecycle and policy
 		// before mutating queue state.
-		if (!draftLeaseValid(ctx, draft, activeStore, phaseLeaf) || pendingDraft !== draft) {
+		if (!draftLeaseValid(ctx, draft, activeStore, phaseLeaf, "between-tools") || pendingDraft !== draft) {
 			return { ok: false, message: "The draft or its lease changed while checking the mirror; commit is refused.", details: { queued: false } };
 		}
 		if (current === undefined || textDigest(current) !== expectedDigest) {
@@ -1178,7 +1196,7 @@ function verifyCustomEntry(ctx: ExtensionContext, expected: unknown, customType 
 		const manager = ctx.sessionManager as unknown as {
 			buildContextEntries?: () => unknown[];
 			buildSessionProjection?: () => {
-				entries?: Array<{ sourceEntry?: { id?: unknown }; messages?: unknown }>;
+				entries?: Array<{ sourceEntry?: { id?: unknown; type?: string }; messages?: unknown }>;
 			};
 		};
 		try {
@@ -1190,7 +1208,7 @@ function verifyCustomEntry(ctx: ExtensionContext, expected: unknown, customType 
 				for (const entry of entries) {
 					const id = entry.sourceEntry?.id;
 					if (typeof id !== "string" || !id || !Array.isArray(entry.messages)) return undefined;
-					refs.push({ id, messages: contextHookMessages(entry.messages as LiveContextMessage[]) });
+					refs.push({ id, type: entry.sourceEntry?.type, messages: contextHookMessages(entry.messages as LiveContextMessage[]) });
 				}
 				return refs;
 			}
@@ -1202,7 +1220,7 @@ function verifyCustomEntry(ctx: ExtensionContext, expected: unknown, customType 
 				const id = (entry as { id?: unknown })?.id;
 				if (typeof id !== "string" || !id) return undefined;
 				const messages = sessionEntryToContextMessages(entry as never) as LiveContextMessage[];
-				refs.push({ id, messages: contextHookMessages(messages) });
+				refs.push({ id, type: (entry as { type?: string }).type, messages: contextHookMessages(messages) });
 			}
 			return refs;
 		} catch {
@@ -1659,7 +1677,7 @@ function verifyCustomEntry(ctx: ExtensionContext, expected: unknown, customType 
 		const sessionRawMessages = entries?.length ? entries.flatMap(entry => entry.messages) : contextHookMessages(asLiveMessages(
 			buildSessionContext(ctx.sessionManager.getEntries(), ctx.sessionManager.getLeafId()).messages,
 		));
-		if (entries && editingMode === "clm") cleanup.bind(sessionRawMessages, entries);
+		if (entries && editingMode === "clm") cleanup.bind(sessionRawMessages, entries, observationCap.mode === "warn" ? observationCap.maxCharacters : undefined);
 		const sessionProjection = state.enabled ? applyProjection(sessionRawMessages, activeCheckpoint()) : undefined;
 		const visibleRaw = selectContextVisibleMessages(sessionRawMessages);
 		const effective = cleanup.visible(selectContextVisibleMessages(
@@ -1910,9 +1928,10 @@ function verifyCustomEntry(ctx: ExtensionContext, expected: unknown, customType 
 		return { systemPrompt: sections.join("\n\n") };
 	});
 
-	pi.on("context", async (event, ctx) => {
+	pi.on("context", (event, ctx) => renderContext(ctx, asLiveMessages(event.messages)));
+
+	async function renderContext(ctx: ExtensionContext, rawMessages: LiveContextMessage[]): Promise<{ messages: AgentMessage[] } | undefined> {
 		verificationContext = ctx;
-		const rawMessages = asLiveMessages(event.messages);
 		if (!state.enabled) {
 			turnBaseline = undefined;
 			pendingDraft = undefined;
@@ -1952,7 +1971,20 @@ function verifyCustomEntry(ctx: ExtensionContext, expected: unknown, customType 
 		}
 
 		// Activate any accepted draft at this verified context boundary before rendering.
-		if (editingMode === "clm") cleanup.bind(rawMessages, branchEntries(ctx) ?? []);
+		if (editingMode === "clm") cleanup.bind(rawMessages, branchEntries(ctx) ?? [], observationCap.mode === "warn" ? observationCap.maxCharacters : undefined);
+		const initialLeaf = ctx.sessionManager.getLeafId() ?? null;
+		const initialStore = store;
+		const initialEpoch = lifecycleEpoch;
+		const initialPolicy = policyEpoch;
+		const initialSession = ctx.sessionManager.getSessionId();
+		function refreshOrRecover(leaf: string | null, reason: string) {
+			if (store === initialStore && lifecycleEpoch === initialEpoch && policyEpoch === initialPolicy &&
+				state.enabled && ctx.sessionManager.getSessionId() === initialSession) {
+				const fresh = deliveredLedger(ctx, rawMessages, leaf);
+				if (fresh) return renderContext(ctx, fresh);
+			}
+			return failClosedContext(ctx, reason);
+		}
 		const commitResult = await commitPendingDraft(ctx, rawMessages);
 		if (quarantined !== undefined) {
 			pendingDraft = undefined;
@@ -1977,9 +2009,9 @@ function verifyCustomEntry(ctx: ExtensionContext, expected: unknown, customType 
 
 		// The await is a lease boundary. If tree navigation or store replacement changed the
 		// verified ledger, do not continue with the pre-await raw event messages.
-		if (!rawLedgerMatches(ctx, rawMessages)) {
-			return await failClosedContext(
-				ctx,
+		if (commitResult === "retry" || !rawLedgerMatches(ctx, rawMessages)) {
+			return await refreshOrRecover(
+				commitResult === "committed" && runtimeActive ? runtimeActive.leafId : initialLeaf,
 				`The verified session ledger changed during draft ${commitResult === "committed" ? "publication" : "commit"}; the pre-await context was discarded.`,
 			);
 		}
@@ -2252,8 +2284,8 @@ function verifyCustomEntry(ctx: ExtensionContext, expected: unknown, customType 
 			};
 		} catch (error) {
 			if (!renderLeaseValid()) {
-				return await failClosedContext(
-					ctx,
+				return await refreshOrRecover(
+					renderLeafId,
 					"The session tree, ledger, store, lifecycle or policy changed during mirror refresh; the pre-await context was discarded.",
 				);
 			}
@@ -2263,8 +2295,8 @@ function verifyCustomEntry(ctx: ExtensionContext, expected: unknown, customType 
 			ctx.ui.notify(pendingNotice ?? message, "error");
 		}
 		if (!renderLeaseValid()) {
-			return await failClosedContext(
-				ctx,
+			return await refreshOrRecover(
+				renderLeafId,
 				"The session tree, ledger, store, lifecycle or policy changed during mirror refresh; the pre-await context was discarded.",
 			);
 		}
@@ -2313,13 +2345,13 @@ function verifyCustomEntry(ctx: ExtensionContext, expected: unknown, customType 
 			);
 		}
 		if (!renderLeaseValid()) {
-			return await failClosedContext(
-				ctx,
+			return await refreshOrRecover(
+				renderLeafId,
 				"The session tree, ledger, store, lifecycle or policy changed before the response was returned; the pre-await context was discarded.",
 			);
 		}
 		return { messages: asAgentMessages(output) };
-	});
+	}
 
 	pi.on("session_before_compact", async (event, ctx) => {
 		if (editingMode !== "clm" || !state.enabled || nativeCompaction === "on" || event.reason === "manual") return undefined;
@@ -2513,9 +2545,15 @@ function verifyCustomEntry(ctx: ExtensionContext, expected: unknown, customType 
 			),
 		] as AgentMessage[];
 		const editTurnRaw = asLiveMessages(editTurnMessages);
-		const anchoredSource = editTurnRaw.length > 0
-			? [...baseline.rawMessages, ...editTurnRaw]
-			: baseline.rawMessages;
+		// Only absorb the editing turn when it immediately follows the mirror baseline.
+		// A user or extension message interleaved with tool execution belongs in the live suffix.
+		let anchoredSource = baseline.rawMessages;
+		if (editTurnRaw.length) {
+			const observed = ledgerMessages(ctx)?.slice(baseline.rawMessages.length, baseline.rawMessages.length + editTurnRaw.length) ?? [];
+			if (editingMode !== "clm" || (observed.length === editTurnRaw.length && digestMessages(observed) === digestMessages(editTurnRaw))) {
+				anchoredSource = [...baseline.rawMessages, ...editTurnRaw];
+			}
+		}
 		let checkpoint;
 		let resolvedWarnings: string[] = [];
 		try {
