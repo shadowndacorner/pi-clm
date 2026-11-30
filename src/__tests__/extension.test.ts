@@ -916,6 +916,67 @@ describe("live-context extension lifecycle", () => {
 });
 
 describe("pi-clm entry point", () => {
+	test("a committed tidy preserves native thinking levels on retained assistant messages", async () => {
+		const harness = createHarness();
+		harness.ctx.sessionManager.buildSessionProjection = () => ({
+			entries: harness.ctx.sessionManager.buildContextEntries().map((entry: { id: string; message: LiveContextMessage }) => ({
+				sourceEntry: { id: entry.id },
+				messages: [entry.message],
+			})),
+		});
+		clmExtension(harness.pi);
+		await emit(harness, "session_start", { reason: "startup" });
+		try {
+			const [before] = await emit(harness, "before_agent_start", { systemPrompt: "base" });
+			const path = before.systemPrompt.match(/mirrored at `([^`]+)`/)[1];
+			const [owner, assistant] = rawConversation();
+			const removed = {
+				...assistant,
+				content: [{ type: "text", text: "Deleted prior investigation" }],
+				providerThinkingLevel: "low",
+			};
+			const retained = {
+				...assistant,
+				content: [{ type: "text", text: "Retained investigation to shorten" }],
+				thinkingLevel: "high",
+				providerThinkingLevel: "medium",
+				timestamp: 3,
+			};
+			const later = {
+				...assistant,
+				content: [{ type: "text", text: "Later retained answer" }],
+				thinkingLevel: "off",
+				timestamp: 4,
+			};
+			const raw = [owner, removed, retained, later];
+			await emit(harness, "context", { messages: raw });
+			const mirror = await readFile(path, "utf8");
+			assert.doesNotMatch(mirror, /thinkingLevel|providerThinkingLevel/);
+			await writeFile(path, mirror
+				.replace(/^\[\[CTX_TURN .* index=2 role=assistant .*\]\]\nDeleted prior investigation\n\n/m, "")
+				.replace("Retained investigation to shorten", "Short conclusion"));
+			await emit(harness, "turn_end", {});
+			const commit = await harness.tools.get("live_context_commit").execute("commit-1", {}, undefined, undefined, harness.ctx);
+			assert.equal(commit.details.queued, true, String(commit.content[0].text));
+
+			const suffix = {
+				...assistant,
+				content: [{ type: "text", text: "New answer" }],
+				providerThinkingLevel: "high",
+				timestamp: 5,
+			};
+			const [projected] = await emit(harness, "context", { messages: [...raw, suffix] });
+			const retainedAssistants = (projected.messages as LiveContextMessage[]).filter((message) => message.role === "assistant");
+			assert.deepEqual(retainedAssistants, [
+				{ ...retained, content: [{ type: "text", text: "Short conclusion" }] },
+				later,
+				suffix,
+			]);
+			assert.equal(retainedAssistants[1], later);
+			assert.equal(retainedAssistants[2], suffix);
+		} finally { await emit(harness, "session_shutdown", {}); }
+	});
+
 	test("an accepted CLM draft is memory-only and does not require a durable append", async () => {
 		const harness = createHarness();
 		clmExtension(harness.pi);
