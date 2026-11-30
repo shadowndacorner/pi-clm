@@ -12,7 +12,9 @@ that made the material redundant.
 
 ## The default operation: a tidy pass
 
-TIDY is optional. If nothing in the context is demonstrably redundant, write nothing. A tidy pass
+Keep each warned block while you still need its full contents. Once you have extracted its finding,
+shorten it before the next task tool call. Save or reuse the cleanup-resume note, patch the full
+block ID in the mirror named in the current system prompt, commit, then return to the saved action. A tidy pass
 shortens or replaces block **bodies** where they sit, keeps every header you retain, and leaves
 every other block byte-identical.
 

@@ -960,6 +960,7 @@ describe("pi-clm entry point", () => {
 		try {
 			const initial = await project();
 			const anchor = initial.findIndex(isNote);
+			assert.match(String(initial[anchor]?.content), /Resume after the cleanup commit: Check the checksum/);
 			assert.equal(anchor, 3, "first safe boundary follows the annotation tool result");
 			let previous = render(initial);
 			const transitions = [];

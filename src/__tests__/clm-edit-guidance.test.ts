@@ -77,7 +77,8 @@ describe("CLM live-context skill", () => {
 	});
 	test("teaches the tidy pass, the self-test, and the helper, without a shrink mandate", () => {
 		const skill = readFileSync(join(SKILL_DIR, "SKILL.md"), "utf8");
-		assert.match(skill, /TIDY is optional/);
+		assert.match(skill, /shorten it before the next task tool call/);
+		assert.match(skill, /current system prompt, commit, then return to the saved action/);
 		assert.match(skill, /self-test/i);
 		assert.match(skill, /Which exact ids change/i);
 		assert.match(skill, /clm-tidy/);

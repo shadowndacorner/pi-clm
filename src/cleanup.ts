@@ -4,7 +4,7 @@ import type { ContextEditTrace, LiveContextMessage } from "./types.ts";
 
 export const CLEANUP_REMINDER = "pi-clm-cleanup-reminder";
 export const CLEANUP_RESOLVED = "pi-clm-cleanup-resolved";
-export const CLEANUP_RESUME_GUIDANCE = "Before the first mirror edit of an in-context tidy, create one live_context_annotate continuity note with purpose=cleanup-resume. Anchor it to the task you are interrupting. Put your exact next work action in futureAction. Reuse it through retries. After the commit, resume that action and resolve the note once back on task; newer user instructions take precedence.";
+export const CLEANUP_RESUME_GUIDANCE = "Once you can name what a warned block proved and preserve the details you still need, make the in-place tidy your next tool action. Before editing, create or reuse one live_context_annotate continuity note with purpose=cleanup-resume, anchored to the interrupted task, with the exact next work action in futureAction. With that note saved, patch the spent block using its full ID and the mirror path in the current Editable context instructions. If an old path fails, use the current instructions to locate the mirror. Commit the validated draft with live_context_commit, then resume the saved action and resolve the note. Follow any newer user direction. Keep a block intact while your next step still needs its full contents.";
 
 export const TOOL_TIDY_GUIDANCE = "Use the full output as long as the investigation needs it. Once you have the evidence you need, shorten this result in place while it is recent. Keep the source, finding, and any exact details you will use again.";
 const EARLIER_TOOL_GUIDANCE = "Once you have the evidence you need, consider tidying this result now while the cached prefix before it is still reusable.";
@@ -85,7 +85,7 @@ export class CleanupWarnings {
 		const repeat = [...targets.keys()].some(ref => latest.has(ref) && turn - latest.get(ref)! >= 4);
 		return [...targets.values()].filter(({ ref }) => repeat || !latest.has(ref)).map(({ ref, label }) => ({
 			customType: CLEANUP_REMINDER,
-			content: `[CLM tidy] ${ref} (${label}). Once its finding is enough, shorten this block in place. Before tidying, save your next work action in one cleanup-resume continuity note.`,
+			content: `[CLM tidy] ${ref} (${label}). Once you have its finding, tidy this block before the next task tool call. Create or reuse the cleanup-resume note, patch this full ID in the current mirror, commit, then continue the saved action.`,
 			display: false,
 			details: { ref, turn },
 		}));

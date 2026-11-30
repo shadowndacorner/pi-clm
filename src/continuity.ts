@@ -280,7 +280,7 @@ export function formatContinuityMessage(options: {
 		sections.push(
 			`- [${annotation.id}] ${annotation.retention}: ${compactLine(annotation.title, 120)}`,
 			`  Why: ${compactLine(annotation.reason, 240)}`,
-			`  Next: ${compactLine(annotation.futureAction, 240)}`,
+			`  ${annotation.purpose === "cleanup-resume" ? "Resume after the cleanup commit" : "Next"}: ${compactLine(annotation.futureAction, 240)}`,
 			`  Source: ${annotation.source.entryId} · recall with live_context_recall({ id: "${annotation.id}" })`,
 		);
 		if (annotation.retention !== "pin") continue;
