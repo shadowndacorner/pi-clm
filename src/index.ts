@@ -857,8 +857,8 @@ function verifyCustomEntry(ctx: ExtensionContext, expected: unknown, customType 
 		return locked;
 	}
 
-	/** Between commit phases Pi appends ordinary messages, including the commit call and its result. */
-	function isDraftContinuation(ctx: ExtensionContext, anchor: string | null, tip: string | null): boolean {
+	/** Only between draft phases can visible calls, results, and cleanup reminders advance the branch. */
+	function isBranchContinuation(ctx: ExtensionContext, anchor: string | null, tip: string | null, phase: "between-tools" | "publishing"): boolean {
 		if (tip === anchor) return true;
 		if (tip === null || anchor === null) return false;
 		const branch = ctx.sessionManager.getBranch();
@@ -867,6 +867,9 @@ function verifyCustomEntry(ctx: ExtensionContext, expected: unknown, customType 
 		for (let i = anchorIndex + 1; i < branch.length; i++) {
 			const entry = branch[i];
 			if (entry.parentId !== branch[i - 1].id) return false;
+			// ChatSwarm persists watch bookkeeping separately from its model-visible result.
+			if (entry.type === "custom" && entry.customType === "chatswarm-watch-v1") continue;
+			if (phase === "publishing") return false;
 			if (entry.type !== "message" && !(entry.type === "custom_message" && entry.customType === CLEANUP_REMINDER)) return false;
 		}
 		return true;
@@ -879,7 +882,7 @@ function verifyCustomEntry(ctx: ExtensionContext, expected: unknown, customType 
 			state.enabled &&
 			lifecycleEpoch === draft.lifecycleEpoch &&
 			ctx.sessionManager.getSessionId() === draft.sessionId &&
-			(ctx.sessionManager.getLeafId() ?? null) === phaseLeaf &&
+			isBranchContinuation(ctx, phaseLeaf, ctx.sessionManager.getLeafId() ?? null, "publishing") &&
 			policyEpoch === draft.policyEpoch &&
 			policyDigest() === draft.settingsDigest &&
 			draft.baseRevision === activeRevision();
@@ -902,7 +905,7 @@ function verifyCustomEntry(ctx: ExtensionContext, expected: unknown, customType 
 		}
 		const activeStore = store;
 		const phaseLeaf = ctx.sessionManager.getLeafId() ?? null;
-		if (!isDraftContinuation(ctx, draft.leafId, phaseLeaf) || !draftLeaseValid(ctx, draft, activeStore, phaseLeaf)) {
+		if (!isBranchContinuation(ctx, draft.leafId, phaseLeaf, "between-tools") || !draftLeaseValid(ctx, draft, activeStore, phaseLeaf)) {
 			pendingDraft = undefined;
 			queueOutcomeNotice("Queued draft was discarded because its lease changed.");
 			return "aborted";
@@ -1017,7 +1020,7 @@ function verifyCustomEntry(ctx: ExtensionContext, expected: unknown, customType 
 		const activeStore = store;
 		if (!activeStore) return { ok: false, message: "The mirror store is unavailable; commit is refused.", details: { queued: false } };
 		const phaseLeaf = ctx.sessionManager.getLeafId() ?? null;
-		if (!isDraftContinuation(ctx, draft.leafId, phaseLeaf) || !draftLeaseValid(ctx, draft, activeStore, phaseLeaf)) {
+		if (!isBranchContinuation(ctx, draft.leafId, phaseLeaf, "between-tools") || !draftLeaseValid(ctx, draft, activeStore, phaseLeaf)) {
 			return { ok: false, message: "The draft's lease or base revision changed; edit and commit again.", details: { queued: false } };
 		}
 		const expectedDigest = draft.renderedDigest ?? draft.acceptedMirrorDigest;
@@ -1989,7 +1992,7 @@ function verifyCustomEntry(ctx: ExtensionContext, expected: unknown, customType 
 			state.enabled &&
 			lifecycleEpoch === renderEpoch &&
 			ctx.sessionManager.getSessionId() === renderSessionId &&
-			(ctx.sessionManager.getLeafId() ?? null) === renderLeafId &&
+			isBranchContinuation(ctx, renderLeafId, ctx.sessionManager.getLeafId() ?? null, "publishing") &&
 			policyEpoch === renderPolicyEpoch &&
 			policyDigest() === renderSettingsDigest &&
 			rawLedgerMatches(ctx, rawMessages);

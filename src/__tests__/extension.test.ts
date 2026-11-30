@@ -1995,6 +1995,33 @@ describe("pi-clm entry point", () => {
 });
 
 describe("pi-clm lease and durability boundaries", () => {
+	test("watch metadata arriving during mirror refresh preserves a committed block and its ID", async (t) => {
+		const raw = rawConversation();
+		const harness = createHarness([{ type: "message", id: "anchor", parentId: null, message: raw[1] }]);
+		harness.ctx.sessionManager.getLeafId = () => harness.branch.at(-1)?.id;
+		liveContextExtension(harness.pi, { editingMode: "clm" });
+		await emit(harness, "session_start", { reason: "startup" });
+		try {
+			await emit(harness, "context", { messages: raw });
+			const [prompt] = await emit(harness, "before_agent_start", { systemPrompt: "base" });
+			const path = prompt.systemPrompt.match(/mirrored at `([^`]+)`/)[1];
+			await writeFile(path, compactSecondTurn(await readFile(path, "utf8")));
+			await emit(harness, "turn_end", { message: {}, toolResults: [] });
+			await harness.tools.get("live_context_commit").execute("commit", {}, undefined, undefined, harness.ctx);
+			await emit(harness, "context", { messages: raw });
+			const trimmed = await readFile(path, "utf8");
+			assert.match(trimmed, /Investigation complete/);
+			const write = MirrorStore.prototype.write;
+			t.mock.method(MirrorStore.prototype, "write", function (this: MirrorStore, ...args: Parameters<typeof write>) {
+				harness.pi.appendEntry("chatswarm-watch-v1", { stopped: true });
+				return write.apply(this, args);
+			});
+			const [next] = await emit(harness, "context", { messages: raw });
+			assert.match(JSON.stringify(next.messages), /Investigation complete/);
+			assert.equal(await readFile(path, "utf8"), trimmed);
+		} finally { await emit(harness, "session_shutdown", {}); }
+	});
+
 	test("CLM: a tree move during publication invalidates the queued draft", async (t) => {
 		const harness = createHarness();
 		liveContextExtension(harness.pi, { editingMode: "clm" });
