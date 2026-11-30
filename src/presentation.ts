@@ -151,7 +151,7 @@ that edit.
 
 Prefer the checked helper to hand-rolled rewrites: \`python3 ${helper} --file ${path} --list\` prints the metadata line, current headers and block sizes; \`--patch
 <id>=<new body>\` and \`--drop <id>\` apply localized changes, refuse a stale draft, and report
-the resulting shape. \`--dry-run\` previews without writing.
+the resulting shape. Run the helper directly so its exit status and stderr reach you. Use --list for actual headers; raw searches can match old IDs quoted in message bodies. A patch edits the draft. Only a committed revision confirms cleanup. \`--dry-run\` previews without writing.
 
 Keep the LIVE_CONTEXT metadata line and every retained CTX_TURN header unchanged, and re-read
 line 1 and the headers immediately before writing: headers must carry the current document

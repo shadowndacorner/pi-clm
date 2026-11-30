@@ -870,7 +870,7 @@ function verifyCustomEntry(ctx: ExtensionContext, expected: unknown, customType 
 			// ChatSwarm persists watch bookkeeping separately from its model-visible result.
 			if (entry.type === "custom" && entry.customType === "chatswarm-watch-v1") continue;
 			if (phase === "publishing") return false;
-			if (entry.type !== "message" && !(entry.type === "custom_message" && entry.customType === CLEANUP_REMINDER)) return false;
+			if (entry.type !== "message" && !(entry.type === "custom_message" && (entry.customType === CLEANUP_REMINDER || entry.customType === "chatswarm-result-v1"))) return false;
 		}
 		return true;
 	}
@@ -1021,7 +1021,8 @@ function verifyCustomEntry(ctx: ExtensionContext, expected: unknown, customType 
 		if (!activeStore) return { ok: false, message: "The mirror store is unavailable; commit is refused.", details: { queued: false } };
 		const phaseLeaf = ctx.sessionManager.getLeafId() ?? null;
 		if (!isBranchContinuation(ctx, draft.leafId, phaseLeaf, "between-tools") || !draftLeaseValid(ctx, draft, activeStore, phaseLeaf)) {
-			return { ok: false, message: "The draft's lease or base revision changed; edit and commit again.", details: { queued: false } };
+			pendingDraft = undefined;
+			return { ok: false, message: "The draft's lease or base revision changed. Draft discarded. The next request restores the active mirror; reapply the edit there.", details: { queued: false } };
 		}
 		const expectedDigest = draft.renderedDigest ?? draft.acceptedMirrorDigest;
 		let current: string | undefined;

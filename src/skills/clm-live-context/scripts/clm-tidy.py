@@ -118,7 +118,7 @@ def find(blocks: list[Block], block_id: str) -> Block:
     more = len(blocks) - 40
     if more > 0:
         shown += f", … {more} more (re-run --list for all)"
-    raise MirrorError(f"no block with id {block_id}. Current ids: {shown}")
+    raise MirrorError(f"no block with id {block_id}. Check this mirror’s --list output; an ID quoted in a body is not a header. Current ids: {shown}")
 
 
 def shape_report(before_sizes: list[int], after: list[Block], patched: list[str], dropped: list[str]) -> str:

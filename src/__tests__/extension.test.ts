@@ -2073,7 +2073,7 @@ describe("pi-clm lease and durability boundaries", () => {
 });
 
 describe("CLM queue validation and lease fail-closed", () => {
-	test("Pi appending the commit call and its result preserves the draft on the same branch", async () => {
+	test("commit refusal restores the active mirror and a same-branch ChatSwarm delivery preserves the next draft", async () => {
 		const harness = createHarness([{ id: "edit-result", type: "message", parentId: null, message: rawConversation().at(-1) }]);
 		harness.ctx.sessionManager.getLeafId = () => harness.branch.at(-1)?.id;
 		clmExtension(harness.pi);
@@ -2090,14 +2090,24 @@ describe("CLM queue validation and lease fail-closed", () => {
 			harness.branch.push({ id: "commit-call", type: "message", parentId: "another-branch", message: call });
 			const commit = harness.tools.get("live_context_commit");
 			assert.equal((await commit.execute("commit", {}, undefined, undefined, harness.ctx)).details.queued, false);
-			harness.branch.at(-1).parentId = "edit-result";
+			harness.branch.pop(); // Return the fixture to the verified edit branch.
+			// A refused draft must stop masking the original block on the next request.
+			await emit(harness, "context", { messages: raw });
+			assert.doesNotMatch(await readFile(path, "utf8"), /Investigation complete/);
+			await writeFile(path, compactSecondTurn(await readFile(path, "utf8")));
+			await emit(harness, "turn_end", { message: {}, toolResults: [] });
+			const delivery = { role: "custom", customType: "chatswarm-result-v1", content: "Review finished", display: false, timestamp: 3 };
+			harness.branch.push({ type: "custom_message", id: "delivery", parentId: "edit-result", customType: delivery.customType,
+				content: delivery.content, display: false, timestamp: new Date(3).toISOString() });
+			harness.branch.push({ id: "commit-call", type: "message", parentId: "delivery", message: call });
 			assert.equal((await commit.execute("commit", {}, undefined, undefined, harness.ctx)).details.queued, true);
 			const result = { role: "toolResult", toolCallId: "commit", toolName: "live_context_commit", content: "queued" };
 			harness.branch.push({ id: "commit-result", type: "message", parentId: "commit-call", message: result });
-			const [next] = await emit(harness, "context", { messages: [...raw, call, result] });
+			const [next] = await emit(harness, "context", { messages: [...raw, delivery, call, result] });
 			assert.match(JSON.stringify(next.messages), /Committed revision 1/);
 			assert.match(JSON.stringify(next.messages), /Investigation complete/);
 			assert.ok(next.messages.includes(result));
+			assert.ok(next.messages.includes(delivery));
 		} finally { await emit(harness, "session_shutdown", {}); }
 	});
 
