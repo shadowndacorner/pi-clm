@@ -1725,16 +1725,16 @@ describe("pi-clm entry point", () => {
 		harness.ctx.getSystemPrompt = () => "";
 		await emit(harness, "session_start", { reason: "startup" });
 		try {
-			const compact = (args: string) => harness.commands.get("clm-tidy").handler(args, harness.ctx);
+			const tidy = (args: string) => harness.commands.get("clm-tidy").handler(args, harness.ctx);
 			assert.ok(harness.commands.has("clm-tidy"), "a top-level command, so completion lists it beside Pi's /compact");
-			await compact("");
+			await tidy("");
 			assert.match(harness.notifications.at(-1)!, /Nothing to tidy yet/);
 			assert.equal(harness.sentUserMessages.length, 0);
 
 			await emit(harness, "context", { messages: [{ role: "user", content: "x".repeat(40_000), timestamp: 1 }] });
 			await harness.commands.get("clm").handler("path", harness.ctx);
 			const mirror = harness.notifications.at(-1)!;
-			await compact("");
+			await tidy("");
 			const sent = harness.sentUserMessages.at(-1)!;
 			assert.equal(sent.options, undefined, "idle: sent now");
 			const prompt = String(sent.content);
@@ -1743,13 +1743,13 @@ describe("pi-clm entry point", () => {
 			assert.doesNotMatch(prompt, /\{\{|Also:/);
 			assert.match(harness.notifications.at(-1)!, /Asked the model to tidy its context \(now about 10k tokens\)/);
 
-			await compact("keep the PR numbers");
+			await tidy("keep the PR numbers");
 			assert.match(String(harness.sentUserMessages.at(-1)!.content), /\n\nAlso: keep the PR numbers\n\n/);
 
 			// Busy: say so, wait for the run to finish, then send.
 			harness.ctx.isIdle = () => false;
 			harness.ctx.waitForIdle = async () => { harness.ctx.isIdle = () => true; };
-			await compact("");
+			await tidy("");
 			assert.match(harness.notifications.at(-2)!, /when the current run finishes/);
 			assert.equal(harness.sentUserMessages.length, 3);
 			assert.equal(harness.sentUserMessages.at(-1)!.options, undefined);
@@ -1763,13 +1763,21 @@ describe("pi-clm entry point", () => {
 			assert.match(harness.notifications.at(-1)!, /CLM Tidy prompt: compact\.md\./);
 			await harness.commands.get("clm").handler("config tidy-prompt /nonexistent/compact.md", harness.ctx);
 			assert.match(harness.notifications.at(-1)!, /tidy prompt not loaded/);
-			await compact("tidy up");
+			await tidy("tidy up");
 			assert.equal(String(harness.sentUserMessages.at(-1)!.content), `Shrink ${mirror} (10k). Also: tidy up`);
 
+			await harness.commands.get("clm-compact").handler("aim for 20k; keep the PR numbers", harness.ctx);
+			const aggressive = String(harness.sentUserMessages.at(-1)!.content);
+			assert.match(aggressive, /Aggressively reduce/);
+			assert.match(aggressive, /declared FULL REWRITE/);
+			assert.match(aggressive, /live_context_commit/);
+			assert.ok(aggressive.includes(mirror));
+			assert.match(aggressive, /Also: aim for 20k; keep the PR numbers/);
+
 			await harness.commands.get("clm").handler("off", harness.ctx);
-			await compact("");
+			await tidy("");
 			assert.match(harness.notifications.at(-1)!, /CLM is off/);
-			assert.equal(harness.sentUserMessages.length, 4);
+			assert.equal(harness.sentUserMessages.length, 5);
 		} finally { await emit(harness, "session_shutdown", {}); }
 	});
 
@@ -1834,7 +1842,7 @@ describe("pi-clm entry point", () => {
 			harness.ctx.isIdle = () => false;
 			harness.ctx.waitForIdle = () => new Promise<void>((resolve) => { release = resolve; });
 			const first = harness.commands.get("clm-tidy").handler("", harness.ctx);
-			await harness.commands.get("clm-tidy").handler("", harness.ctx);
+			await harness.commands.get("clm-compact").handler("", harness.ctx);
 			assert.match(harness.notifications.at(-1)!, /already waiting for the current run/);
 			harness.ctx.isIdle = () => true;
 			release();

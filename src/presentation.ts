@@ -165,8 +165,7 @@ do not copy their notes into it. Finish the write before the turn ends;
 background writers are unsupported.
 
 FULL REWRITE is the exception, not the default: delete every [[CTX_TURN ...]] header line and
-write free text, which becomes one notes block placed after your owner turns. Reach for it only
-when localized trims cannot free enough room for the next request, and put the declaration on its own line before the summary:
+write free text, which becomes one notes block placed after your owner turns. Use it when the owner requests /clm-compact or localized trims cannot free enough room for the next request. Put the declaration on its own line before the summary:
 [[CLM REWRITE revision=<current revision> document=<current nonce> reason=<reason>]]. Never use it because the context feels untidy. A draft that still carries headers
 from an earlier revision is rejected as stale — it is never treated as a rewrite.`;
 	return `## Live context management

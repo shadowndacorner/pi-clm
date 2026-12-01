@@ -42,6 +42,7 @@ Requires Node >= 22 and a recent Pi (`@earendil-works/pi-coding-agent`).
 | `/clm status` | three lines: next request vs budget, edits, changed settings |
 | `/clm config` | open **settings**; `/clm config <setting> <value>` changes one, `/clm config reset` drops this session's changes<br><img src=".github/images/settings.png" alt="The settings page: sizes, guard, files, and every setting" width="720"> |
 | `/clm-tidy [instructions]` | ask the model to tidy its own context now — trim spent blocks where they sit; anything you add (e.g. what to keep) is passed along. The result shows on the **edits** page |
+| `/clm-compact [instructions]` | ask the model to aggressively condense the whole live context. Give a target or name details to keep. The model can preserve useful exchanges or commit a declared full rewrite into continuation notes. |
 | `/clm on` / `off` / `reset` | enable, use raw context, discard the projection |
 
 In the panel: `1–4` or `Tab` switch pages, `← →` step through edit points, `z`

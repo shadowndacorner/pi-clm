@@ -829,7 +829,7 @@ export function applyContextDocument(
 
 	// CLM: a file with no header-shaped lines at all is a whole-context rewrite. A bare
 	// summary is not an implicit rewrite: the draft must explicitly opt in by naming the
-	// current revision/document and stating why localized trims cannot free enough room.
+	// current revision/document and giving the reason for the rewrite.
 	// The rewrite becomes one notes block, but every owner (user) turn is kept: a rewrite
 	// may summarise everything the model has already seen, never the owner's instructions.
 	if (options.editingMode === "clm" && parsed.blocks.length === 0 && editedText.trim().length > 0) {
@@ -840,7 +840,7 @@ export function applyContextDocument(
 				snapshot,
 				beforeEstimate,
 				`Headerless context is a whole-context rewrite, but its declaration is invalid: ${rewriteResult.error ?? "no declaration"}. ` +
-					`Start the file with exactly one leading line: [[CLM REWRITE revision=${snapshot.revision} document=${snapshot.documentId} reason=<why localized trims cannot free enough room>]]. ` +
+					`Start the file with exactly one leading line: [[CLM REWRITE revision=${snapshot.revision} document=${snapshot.documentId} reason=<reason for the rewrite>]]. ` +
 					"Without that declaration a headerless draft is not applied; tidy blocks in place and keep the [[CTX_TURN ...]] headers.",
 			);
 		}

@@ -269,17 +269,16 @@ value that is malformed (another version, a hand edit) is ignored with a warning
 `/clm config reset` appends an empty override set. A steering change that fails to load is
 rejected and the previous document stays active, as is a tidy prompt that cannot be read.
 
-## 7d. Model-driven tidying (`/clm-tidy`)
+## 7d. Model-driven tidying and compaction
 
-`src/compact.ts`. `/clm-tidy [instructions]` is a top-level command, so Pi's
-completion lists it beside `/compact`. It waits until the agent is idle, then sends a
-fixed prompt as an ordinary user message: tidy the live context in place by editing the mirror,
-keeping the task, decisions, open items and exact values, and dropping used tool output.
-Text after the command is appended as "Also: …". The model decides how much to remove; its
-edit is validated and committed at turn end like any other, and the harness removes
-nothing itself. (Pi's `/compact` instead summarizes the raw history with a separate call
-and resets the projection.) If the live context changes while it waits (branch switch,
-reset, reload), nothing is sent; a second `/clm-tidy` while one is waiting is refused.
+`src/tidy.ts` supplies the prompts for two top-level commands. `/clm-tidy` asks the
+model to trim spent blocks in place. `/clm-compact` asks it to condense the entire
+working context and authorizes a declared full rewrite. Both accept additional
+instructions, wait for the agent to go idle, and send an ordinary user message.
+The model edits the mirror and queues the validated draft with `live_context_commit`.
+Pi's native `/compact` summarizes raw history with a separate call and resets the
+projection. Both CLM commands share one pending slot and cancel on a branch switch,
+reset, or reload while waiting.
 Without a measured request (e.g. just after resume) the size in the prompt is estimated
 from the reconstructed context. The `tidy prompt` setting (`PI_CLM_TIDY_PROMPT`;
 `default` = built in) replaces the built-in text with a markdown template using

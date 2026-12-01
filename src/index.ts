@@ -100,7 +100,7 @@ import {
 	resetProjectionState,
 	toOutcomeEntry,
 } from "./state.ts";
-import { buildTidyPrompt, loadTidyPrompt } from "./tidy.ts";
+import { buildTidyPrompt, DEFAULT_COMPACT_PROMPT, loadTidyPrompt } from "./tidy.ts";
 import {
 	applyOverrides,
 	changedSettings,
@@ -280,8 +280,8 @@ function policyDigest(): string {
 	})).digest("hex");
 }
 
-	/** A /clm-tidy waiting for the agent to go idle; a second one is refused instead of racing it. */
-	let tidyPending = false;
+	/** Both context editing commands share one idle wait. */
+	let pendingCommand: string | undefined;
 	let pendingNotice: string | undefined;
 	let stickyNotice: string | undefined;
 	let stickyNoticeRepeats = 0;
@@ -1603,40 +1603,38 @@ function verifyCustomEntry(ctx: ExtensionContext, expected: unknown, customType 
 	});
 
 	if (editingMode === "clm") {
-		// A top-level command so Pi's completion shows it beside its own /compact.
-		pi.registerCommand(`${commandName}-tidy`, {
-			description:
-				"Ask the model to compact its own live context now; text after the command is passed along as instructions. (Pi's /compact summarizes the transcript and resets CLM instead.)",
-			handler: async (args, ctx) => tidyCommand(args, ctx),
-		});
+		for (const mode of ["tidy", "compact"] as const) {
+			pi.registerCommand(`${commandName}-${mode}`, {
+				description: mode === "tidy"
+					? "Ask the model to trim spent blocks in place. Add instructions about what to keep."
+					: "Ask the model to aggressively compact its live context. Add a size target or instructions about what to keep.",
+				handler: (args, ctx) => editContextCommand(mode, args, ctx),
+			});
+		}
 	}
 
-	/**
-	 * `/clm-tidy [instructions]`: send the (configurable) tidy prompt as a user
-	 * message. The model does the editing; its edit is validated and committed at turn end
-	 * like any other.
-	 */
-	async function tidyCommand(args: string, ctx: ExtensionCommandContext): Promise<void> {
-		if (tidyPending) {
-			ctx.ui.notify("A /clm-tidy is already waiting for the current run to finish.", "info");
+	async function editContextCommand(mode: "tidy" | "compact", args: string, ctx: ExtensionCommandContext): Promise<void> {
+		const command = `/${commandName}-${mode}`;
+		if (pendingCommand) {
+			ctx.ui.notify(`${pendingCommand} is already waiting for the current run to finish.`, "info");
 			return;
 		}
 		let template: string;
 		try {
-			template = loadTidyPrompt(settings.tidyPrompt);
+			template = mode === "compact" ? DEFAULT_COMPACT_PROMPT : loadTidyPrompt(settings.tidyPrompt);
 		} catch (error) {
 			ctx.ui.notify(error instanceof Error ? error.message : String(error), "warning");
 			return;
 		}
-		tidyPending = true;
+		pendingCommand = command;
 		try {
 			// Measure once the agent is idle, so the size in the prompt is the one the model sees.
-			if (!ctx.isIdle()) ctx.ui.notify("The model will tidy its context when the current run finishes.", "info");
+			if (!ctx.isIdle()) ctx.ui.notify(`The model will ${mode} its context when the current run finishes.`, "info");
 			const epoch = lifecycleEpoch;
 			await ctx.waitForIdle();
 			// A branch switch, reset, reload or /clm off while waiting: that is a different context.
 			if (epoch !== lifecycleEpoch) {
-				ctx.ui.notify("The live context changed while /clm-tidy was waiting, so nothing was sent. Run it again if you still want it.", "warning");
+				ctx.ui.notify(`The live context changed while ${command} was waiting, so nothing was sent. Run it again if you still want it.`, "warning");
 				return;
 			}
 			const activeStore = store;
@@ -1653,7 +1651,7 @@ function verifyCustomEntry(ctx: ExtensionContext, expected: unknown, customType 
 			// No usable measurement (e.g. just after resume): estimate the context that would be sent.
 			const effective = next === undefined && observed === undefined ? contextSnapshot(ctx).effectiveMessages : undefined;
 			if (effective?.length === 0) {
-				ctx.ui.notify("Nothing to tidy yet: the context is empty.", "warning");
+				ctx.ui.notify(`Nothing to ${mode} yet: the context is empty.`, "warning");
 				return;
 			}
 			const current = next ?? observed ?? estimateRequestTokens(ctx, effective ?? []);
@@ -1661,12 +1659,12 @@ function verifyCustomEntry(ctx: ExtensionContext, expected: unknown, customType 
 			try {
 				pi.sendUserMessage(prompt, ctx.isIdle() ? undefined : { deliverAs: "followUp" });
 			} catch (error) {
-				ctx.ui.notify(`/clm-tidy was not sent: ${error instanceof Error ? error.message : String(error)}`, "warning");
+				ctx.ui.notify(`${command} was not sent: ${error instanceof Error ? error.message : String(error)}`, "warning");
 				return;
 			}
-			ctx.ui.notify(`Asked the model to tidy its context (now about ${formatTokens(current)} tokens).`, "info");
+			ctx.ui.notify(`Asked the model to ${mode} its context (now about ${formatTokens(current)} tokens).`, "info");
 		} finally {
-			tidyPending = false;
+			pendingCommand = undefined;
 		}
 	}
 

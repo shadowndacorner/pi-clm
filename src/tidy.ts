@@ -23,13 +23,23 @@ Your next request is about {{current}} tokens{{budget}}. Your context is mirrore
 
 Keep what you still need: the task and the user's latest requests, decisions and their reasons, open items, and exact values (ids, paths, numbers) you will use again. Drop what you no longer need: tool output you have already used, superseded drafts and intermediate steps.
 
-Trim in place: replace the body of each spent block with what it was and what it proved, and keep every header you retain. Apply all of those edits in one write; many localized patches in one revision, not one summary of the conversation. Only if localized trims cannot free enough room, delete every header and write a single notes block in their place, saying why.
+Trim in place: replace the body of each spent block with what it was and what it proved, and keep every header you retain. Apply all of those edits in one write; many localized patches in one revision, not one summary of the conversation. Leave unrelated blocks byte-identical.
 
 {{instructions}}
 
 When the edit is saved, call \`live_context_commit\` to queue it for the next request boundary. Do not assume the queued draft is active in this turn.
 
 Your last step: if the work you were doing is still ongoing, continue it after committing; otherwise, reply in one line: which blocks you trimmed, and the new approximate size.`;
+
+export const DEFAULT_COMPACT_PROMPT = `The owner requested /clm-compact. Aggressively reduce your live context to the working set needed to continue.
+
+Your next request is about {{current}} tokens{{budget}}. The current mirror is at \`{{mirror}}\`. Before editing, save or reuse a cleanup-resume continuity note with the exact next work action. Review the whole conversation. Consolidate completed investigations into their findings, remove intermediate reasoning, redundant tool output and superseded drafts, and keep the active task, owner requirements, decisions and reasons, exact references, unresolved failures, incoming work and next steps. Preserve evidence that would be costly to recover.
+
+Make one broad mirror edit. Keep useful recent exchanges intact where they help. If a single set of continuation notes is sufficient, use the declared FULL REWRITE protocol in Editable context with the current revision, document nonce and reason. CLM retains owner turns in a full rewrite. Follow any size target or retention instructions the owner supplied.
+
+{{instructions}}
+
+After validation, call \`live_context_commit\`. Once the revision is active, continue the saved action subject to newer user direction and resolve the note. If the work is complete, report what you kept.`;
 
 export interface TidyPromptValues {
 	mirror: string;

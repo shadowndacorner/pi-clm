@@ -1,6 +1,6 @@
 ---
 name: clm-live-context
-description: Keep your own context precise by editing the pi-clm mirror in place — trim spent tool output and superseded work where it sits, keep the conversation's structure, and reserve whole-context rewrites for real capacity pressure.
+description: Keep your own context precise by editing the pi-clm mirror in place — trim spent tool output and superseded work where it sits, keep the conversation's structure, and reserve whole-context rewrites for explicit /clm-compact requests or real capacity pressure.
 ---
 
 # Tending your live context
@@ -91,12 +91,12 @@ A full rewrite means deleting every `[[CTX_TURN ...]]` header and writing free t
 only when the draft explicitly opts in and gives a reason. Put this line at the top:
 
 ```text
-[[CLM REWRITE revision=7 document=<the document nonce from line 1> reason=<why localized trims cannot free enough room>]]
+[[CLM REWRITE revision=7 document=<the document nonce from line 1> reason=<reason for this rewrite>]]
 ```
 
 Then write the free text. It becomes one notes block after your owner turns. A bare summary without
 that declaration is rejected: plain summarisation would quietly turn CLM into ordinary compaction.
-Reach for a rewrite only when localized trims cannot free enough room for the next request; it
+Use a rewrite when the owner requests an aggressive pass with /clm-compact or localized trims cannot free enough room for the next request; it
 flattens the structure you will want later — every surviving block becomes a summary, and the next
 turn imitates that shape. A draft that still carries headers from an earlier revision is rejected
 as stale: never leave old headers behind, and re-read line 1 plus the headers immediately before
