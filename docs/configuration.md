@@ -53,7 +53,10 @@ saying which variable is wrong.
 
 - **Budget.** The overflow guard acts above `min(budget − reserve, window − 4096 − reserve)`:
   Pi itself clamps the reply length once a request nears the window, so the guard keeps a
-  request short of that point even when the budget is larger.
+  request short of that point even when the budget is larger. With the guard off, the
+  budget is advisory for commits. With it on, a draft above the limit can still commit
+  if its estimated request is smaller than the active request at the same boundary.
+  This allows several in-place edits to bring a session back under budget.
 - **Calibration.** Sizes are estimated at four characters per token, then corrected with
   the provider's own count of each request. Dense content (code, random strings) can be
   twice as many tokens as the estimate; for a run that starts with such data,

@@ -129,8 +129,6 @@ import {
 const STATUS_KEY = "live-context";
 const CLM_STATE_ENTRIES = new Set([LIVE_CONTEXT_STATE, LIVE_CONTEXT_ANNOTATION, CLM_SETTINGS_ENTRY, CLEANUP_RESOLVED]);
 const NOTICE_TYPE = "live-context-notice";
-/** Conservative token allowance for notices emitted after a CLM commit. */
-const COMMIT_NOTICE_MARGIN_TOKENS = 256;
 /** Reserve for budget/overflow/continuity notices appended after the guard estimate. */
 const REQUEST_NOTICE_RESERVE_TOKENS = 512;
 
@@ -901,6 +899,60 @@ function verifyCustomEntry(ctx: ExtensionContext, expected: unknown, customType 
 			draft.baseRevision === activeRevision();
 	}
 
+	/** Apply the same visibility, tool-group repair, cap and withholding rules to both sides of a commit. */
+	function prepareRequest(
+		ctx: ExtensionContext,
+		effectiveMessages: LiveContextMessage[],
+		suffixMessages: LiveContextMessage[],
+		hasCheckpoint: boolean,
+		outcomeNotice?: string,
+		resolvedWarnings: readonly string[] = [],
+	) {
+		const selectedEffective = cleanup.visible(selectContextVisibleMessages(effectiveMessages), resolvedWarnings);
+		const suffixSet = new Set(suffixMessages);
+		const suffixVisible = selectedEffective.filter(message => suffixSet.has(message));
+		const prefixEnd = Math.max(0, selectedEffective.length - suffixVisible.length);
+		const repairedEffective = repairToolGroupsWithProvenance(
+			selectedEffective,
+			selectedEffective.map((_, index) => index),
+		);
+		effectiveMessages = repairedEffective.messages;
+		const protectBefore = hasCheckpoint
+			? repairedEffective.provenance.filter((sourceIndex) => sourceIndex < prefixEnd).length
+			: 0;
+		if (editingMode === "clm") {
+			effectiveMessages = capObservations(effectiveMessages, observationCap);
+			cleanup.inheritRepresentations(repairedEffective.messages, effectiveMessages);
+		}
+		let overflowNotice: string | undefined;
+		let limit: number | undefined;
+		if (editingMode === "clm" && overflowGuard.mode === "withhold") {
+			const resolved = resolveBudget(budgetPolicy, ctx.model?.contextWindow);
+			if (resolved) {
+				limit = overflowGuardLimit(resolved.budget, resolved.reserve, ctx.model?.contextWindow);
+				const fixedTokens = calibrator.apply(
+					estimateTextTokens(ctx.getSystemPrompt?.() ?? "") + (outcomeNotice ? estimateTextTokens(outcomeNotice) : 0),
+				) + noticeReserveFor(limit);
+				const guarded = applyOverflowGuard(effectiveMessages, {
+					limit,
+					fixedTokens,
+					estimate: (messages) => calibrator.apply(estimateLiveContextTokens(messages)),
+					saveDirectory: store ? join(store.directory, "withheld") : undefined,
+					// Only the raw suffix after the accepted projection is withholdable; the
+					// model's own accepted context is respected. The boundary is tracked through
+					// group-repair provenance, not by subtracting an unrepaired suffix length.
+					protectBefore,
+				});
+				if (guarded.withheld.length > 0) {
+					cleanup.inheritRepresentations(effectiveMessages, guarded.messages);
+					effectiveMessages = guarded.messages;
+					overflowNotice = overflowNoticeText(guarded, limit);
+				}
+			}
+		}
+		return { messages: effectiveMessages, overflowNotice, limit };
+	}
+
 	/**
 	 * Activate a queued draft once, only at a verified context boundary. CLM active
 	 * state is memory-only: the durable checkpoint is not rewritten. The draft is
@@ -931,49 +983,29 @@ function verifyCustomEntry(ctx: ExtensionContext, expected: unknown, customType 
 		}
 		// Learn from the provider's count of the previous request before estimating this one.
 		if (editingMode === "clm") calibrator.observe(lastProviderReportedTokens(rawMessages));
-		// Explicit CLM commit must fit the guard limit after the same cap/withhold/continuity
-		// pipeline that will build the next request, not just after repair.
-		const resolved = resolveBudget(budgetPolicy, ctx.model?.contextWindow);
-		const limit = resolved ? overflowGuardLimit(resolved.budget, resolved.reserve, ctx.model?.contextWindow) : undefined;
-		const selectedProjection = cleanup.visible(selectContextVisibleMessages(projected.messages), draft.resolvedWarnings);
-		const suffixSet = new Set(projected.suffix);
-		const visibleSuffix = selectedProjection.filter(message => suffixSet.has(message));
-		const prefixEnd = Math.max(0, selectedProjection.length - visibleSuffix.length);
-		const repairedProjection = repairToolGroupsWithProvenance(
-			selectedProjection,
-			selectedProjection.map((_, index) => index),
-		);
-		const protectBefore = repairedProjection.provenance.filter((sourceIndex) => sourceIndex < prefixEnd).length;
-		let mirrorMessages = capObservations(repairedProjection.messages, observationCap);
-		cleanup.inheritRepresentations(repairedProjection.messages, mirrorMessages);
+		const prepared = prepareRequest(ctx, projected.messages, projected.suffix, true, undefined, draft.resolvedWarnings);
+		const mirrorMessages = prepared.messages;
 		const resume = annotations.find(note => note.purpose === "cleanup-resume" && !note.resolvedAt);
-		const commitNotice = `Committed revision ${draft.generation} at the next context boundary.${draft.shape ? ` ${draft.shape}` : ""}${resume ? ` Resume: ${resume.futureAction}` : ""}`;
-		if (limit !== undefined && limit > 0) {
-			const fixedTokens =
-				calibrator.apply(
-					estimateTextTokens(ctx.getSystemPrompt?.() ?? "") +
-					estimateTextTokens(pendingNotice ?? "") +
-					estimateTextTokens(commitNotice),
-				) +
-				COMMIT_NOTICE_MARGIN_TOKENS +
-				noticeReserveFor(limit);
-			if (overflowGuard.mode === "withhold") {
-				const guarded = applyOverflowGuard(mirrorMessages, {
-					limit,
-					fixedTokens,
-					estimate: (messages) => calibrator.apply(estimateLiveContextTokens(messages)),
-					saveDirectory: join(store.directory, "withheld"),
-					protectBefore,
-				});
-				cleanup.inheritRepresentations(mirrorMessages, guarded.messages);
-				mirrorMessages = guarded.messages;
-			}
-			const finalMessages = withContinuity(ctx, mirrorMessages);
-			const estimated = fixedTokens + calibrator.apply(estimateLiveContextTokens(finalMessages));
-			if (estimated > limit) {
-				pendingDraft = undefined;
-				queueOutcomeNotice(`Queued draft does not fit the guard limit (${estimated} > ${limit}); trim the mirror and commit again.`);
-				return "aborted";
+		const commitNotice = `[LIVE CONTEXT] Committed revision ${draft.generation} at the next context boundary.${draft.shape ? ` ${draft.shape}` : ""}${resume ? ` Resume: ${resume.futureAction}` : ""}`;
+		const confirmation: LiveContextMessage = { role: "custom", customType: NOTICE_TYPE, content: commitNotice, display: false, timestamp: Date.now() };
+
+		const { limit } = prepared;
+		if (limit !== undefined) {
+			const estimate = (messages: LiveContextMessage[], overflowNotice?: string) =>
+				estimateRequestTokens(ctx, messages, overflowNotice ? [overflowNotice] : []) + noticeReserveFor(limit);
+			const candidate = estimate([...withContinuity(ctx, mirrorMessages), confirmation], prepared.overflowNotice);
+			if (candidate > limit) {
+				// Reproject the active revision on this same ledger, including work that arrived
+				// after the edit. A previous request's count can refer to a different suffix.
+				const checkpoint = activeCheckpoint();
+				const active = applyProjection(rawMessages, checkpoint);
+				const baseline = active.valid ? prepareRequest(ctx, active.messages, active.suffix, Boolean(checkpoint)) : undefined;
+				const before = baseline && estimate(withContinuity(ctx, baseline.messages), baseline.overflowNotice);
+				if (before === undefined || candidate >= before) {
+					pendingDraft = undefined;
+					queueOutcomeNotice(`Queued draft exceeds the guard limit of ${limit} tokens (draft ${candidate}, active ${before ?? "unverified"}). Over-limit edits must reduce the estimated request size.`);
+					return "aborted";
+				}
 			}
 		}
 		const editable = mirrorMessages.filter(message => !reminder(message));
@@ -1021,7 +1053,7 @@ function verifyCustomEntry(ctx: ExtensionContext, expected: unknown, customType 
 			confirmations: [...(runtimeActive?.confirmations ?? []), {
 				afterEntryId: phaseLeaf,
 				fallbackGap: mirrorMessages.length,
-				message: { role: "custom", customType: NOTICE_TYPE, content: `[LIVE CONTEXT] ${commitNotice}`, display: false, timestamp: Date.now() },
+				message: confirmation,
 			}],
 			checkpoint: draft.checkpoint,
 			activatedAt: draft.createdAt,
@@ -2184,49 +2216,10 @@ function verifyCustomEntry(ctx: ExtensionContext, expected: unknown, customType 
 		renderLeafId = ctx.sessionManager.getLeafId() ?? null;
 
 		const visibleRawMessages = selectContextVisibleMessages(rawMessages);
-		const selectedEffective = cleanup.visible(selectContextVisibleMessages(effectiveMessages));
-		const suffixSet = new Set(suffixMessages);
-		const suffixVisible = selectedEffective.filter(message => suffixSet.has(message));
-		const prefixEnd = Math.max(0, selectedEffective.length - suffixVisible.length);
-		const repairedEffective = repairToolGroupsWithProvenance(
-			selectedEffective,
-			selectedEffective.map((_, index) => index),
-		);
-		effectiveMessages = repairedEffective.messages;
-		const protectBefore = activeCheckpoint()
-			? repairedEffective.provenance.filter((sourceIndex) => sourceIndex < prefixEnd).length
-			: 0;
-		if (editingMode === "clm") {
-			effectiveMessages = capObservations(effectiveMessages, observationCap);
-			cleanup.inheritRepresentations(repairedEffective.messages, effectiveMessages);
-		}
-		pendingOverflowNotice = undefined;
-		// Learn from the provider's count of the previous request before estimating this one.
 		if (editingMode === "clm") calibrator.observe(lastProviderReportedTokens(rawMessages));
-		if (editingMode === "clm" && overflowGuard.mode === "withhold") {
-			const resolved = resolveBudget(budgetPolicy, ctx.model?.contextWindow);
-			if (resolved) {
-				const limit = overflowGuardLimit(resolved.budget, resolved.reserve, ctx.model?.contextWindow);
-				const fixedTokens = calibrator.apply(
-					estimateTextTokens(ctx.getSystemPrompt?.() ?? "") + (pendingNotice ? estimateTextTokens(pendingNotice) : 0),
-				) + noticeReserveFor(limit);
-				const guarded = applyOverflowGuard(effectiveMessages, {
-					limit,
-					fixedTokens,
-					estimate: (messages) => calibrator.apply(estimateLiveContextTokens(messages)),
-					saveDirectory: store ? join(store.directory, "withheld") : undefined,
-					// Only the raw suffix after the accepted projection is withholdable; the
-					// model's own accepted context is respected. The boundary is tracked through
-					// group-repair provenance, not by subtracting an unrepaired suffix length.
-					protectBefore,
-				});
-				if (guarded.withheld.length > 0) {
-					cleanup.inheritRepresentations(effectiveMessages, guarded.messages);
-					effectiveMessages = guarded.messages;
-					pendingOverflowNotice = overflowNoticeText(guarded, limit);
-				}
-			}
-		}
+		const prepared = prepareRequest(ctx, effectiveMessages, suffixMessages, Boolean(activeCheckpoint()), pendingNotice);
+		effectiveMessages = prepared.messages;
+		pendingOverflowNotice = prepared.overflowNotice;
 		const visibleSuffixMessages = selectContextVisibleMessages(suffixMessages);
 		const rawTokens = estimateLiveContextTokens(visibleRawMessages);
 		const projectionTokens = sameMessageSequence(visibleRawMessages, effectiveMessages)

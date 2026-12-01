@@ -1968,6 +1968,53 @@ describe("pi-clm entry point", () => {
 			mocked.mock.restore();
 		} finally { await emit(harness, "session_shutdown", {}); }
 	});
+	for (const mode of ["off", "withhold"] as const) {
+		test(`CLM commits successive reductions above budget with guard ${mode}`, async () => {
+			const harness = createHarness();
+			liveContextExtension(harness.pi, { editingMode: "clm", overflow: { mode },
+				budget: { contextBudget: 2_000, reserve: 200 } });
+			const [user, assistant] = rawConversation();
+			const spent = "spent evidence ".repeat(600);
+			const raw = [user, { ...assistant, clmCleanupWarning: true, content: [{ type: "text", text: spent }] },
+				{ ...assistant, timestamp: 3, content: [{ type: "text", text: "working ".repeat(2000) }] }];
+			await emit(harness, "session_start", {});
+			try {
+				await emit(harness, "context", { messages: raw });
+				const [prompt] = await emit(harness, "before_agent_start", { systemPrompt: "base" });
+				const path = prompt.systemPrompt.match(/mirrored at `([^`]+)`/)[1];
+				const ref = (await readFile(path, "utf8")).match(/ id=(warn-[^ ]+)/)![1];
+				raw.push({ role: "custom", customType: "pi-clm-cleanup-reminder", content: "tidy the evidence", details: { ref, turn: 1 } });
+				await emit(harness, "context", { messages: raw });
+				async function edit(from: string, to: string, incoming?: string) {
+					const mirror = await readFile(path, "utf8");
+					assert.ok(mirror.includes(from));
+					await writeFile(path, mirror.replace(from, to));
+					await emit(harness, "turn_end", { message: {}, toolResults: [] });
+					const queued = await harness.tools.get("live_context_commit").execute("commit", {}, undefined, undefined, harness.ctx);
+					assert.equal(queued.details.queued, true);
+					if (incoming) raw.push({ role: "user", content: incoming, timestamp: 4 });
+					const [request] = await emit(harness, "context", { messages: raw });
+					return JSON.stringify(request.messages);
+				}
+				const first = await edit(spent.trimEnd(), "verified evidence");
+				assert.match(first, /Committed revision 1/);
+				assert.doesNotMatch(first, /tidy the evidence/);
+				assert.deepEqual(harness.branch.find(e => e.customType === "pi-clm-cleanup-resolved")?.data, [ref]);
+				const second = await edit("working ".repeat(500), "", "new work ".repeat(800));
+				assert.match(second, /new work/);
+				assert.match(second, /Committed revision 2/);
+				assert.match(second, /verified evidence/);
+				assert.doesNotMatch(second, /tidy the evidence/);
+				const growth = await edit("verified evidence", "larger evidence ".repeat(600));
+				if (mode === "off") assert.match(growth, /Committed revision 3/);
+				else {
+					assert.match(growth, /guard limit/);
+					assert.match(growth, /verified evidence/);
+					assert.doesNotMatch(growth, /Committed revision 3/);
+				}
+			} finally { await emit(harness, "session_shutdown", {}); }
+		});
+	}
 	test("CLM queues an accepted draft and exposes the commit tool", async () => {
 		const harness = createHarness();
 		liveContextExtension(harness.pi, { editingMode: "clm" });
