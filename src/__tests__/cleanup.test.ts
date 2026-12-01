@@ -36,12 +36,17 @@ test("every outstanding occurrence repeats on the fourth turn, even with identic
 test("legacy tool results need the exact arrival warning and matching raw character count", () => {
 	const source = tool();
 	delete source.clmCleanupWarning;
-	source.content = [{ type: "text", text: "a".repeat(70) }, { type: "text",
+	const content = [{ type: "text", text: "a".repeat(70) }, { type: "text",
 		text: "x".repeat(140) + "\n[pi-clm] Large tool result (210 characters). " + TOOL_TIDY_GUIDANCE +
 			"\n[context: ~2,000 of 10,000 tokens after this result]" }];
+	source.content = content;
+	const softLimit = { ...source, content: content.map(part => ({
+		...part, text: part.text.replace("of 10,000 tokens", "of 10,000 (soft limit, capacity 100,000) tokens"),
+	})) };
 	const quoted = { ...source, content: [{ type: "text", text: JSON.stringify(source.content) }] };
 	const warnings = new CleanupWarnings();
-	warnings.bind([source, quoted], [{ id: "a", messages: [source] }, { id: "b", messages: [quoted] }]);
+	warnings.bind([source, quoted, softLimit], [{ id: "a", messages: [source] }, { id: "b", messages: [quoted] }, { id: "c", messages: [softLimit] }]);
+	assert.match(warnings.blockId(softLimit)!, /^warn-c-/);
 	assert.match(warnings.blockId(source)!, /^warn-a-/);
 	assert.equal(warnings.blockId(quoted), undefined);
 });

@@ -34,7 +34,7 @@ function hasPreviousToolWarning(source: LiveContextMessage): boolean {
 	if (!last) return false;
 	const start = last.lastIndexOf("\n[pi-clm] Large tool result (");
 	if (start < 0) return false;
-	const trailer = last.slice(start + 1).replace(/\n\[context: ~[\d,]+ of [\d,]+ tokens after this result\]$/, "");
+	const trailer = last.slice(start + 1).replace(/\n\[context: ~[\d,]+ of [\d,]+(?: \(soft limit, capacity [\d,]+\))? tokens after this result\]$/, "");
 	const count = parts.reduce((sum, part) => sum + part.text.length, 0) - (last.length - start);
 	const prefix = `[pi-clm] Large tool result (${count.toLocaleString("en-US")} characters). `;
 	return trailer === prefix + TOOL_TIDY_GUIDANCE || trailer === prefix + EARLIER_TOOL_GUIDANCE;

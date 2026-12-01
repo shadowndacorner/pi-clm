@@ -2441,11 +2441,14 @@ function verifyCustomEntry(ctx: ExtensionContext, expected: unknown, customType 
 			warnedToolCalls.add(event.toolCallId);
 			notices.push(`[pi-clm] Large tool result (${characters.toLocaleString("en-US")} characters). ${TOOL_TIDY_GUIDANCE}`);
 		}
-		const resolved = sizeTrailer && resolveBudget(budgetPolicy, ctx.model?.contextWindow);
+		const capacity = ctx.model?.contextWindow;
+		const resolved = sizeTrailer && resolveBudget(budgetPolicy, capacity);
 		if (resolved) {
 			const resultTokens = calibrator.apply(textParts.reduce((sum, part) => sum + estimateTextTokens(part.text), 0));
 			const approx = (lastBudgetReading?.estimated ?? 0) + resultTokens;
-			notices.push(`[context: ~${approx.toLocaleString("en-US")} of ${resolved.budget.toLocaleString("en-US")} tokens after this result]`);
+			const capacityNote = capacity !== undefined && Number.isFinite(capacity) && capacity > 0 && capacity !== resolved.budget
+				? ` (soft limit, capacity ${capacity.toLocaleString("en-US")})` : "";
+			notices.push(`[context: ~${approx.toLocaleString("en-US")} of ${resolved.budget.toLocaleString("en-US")}${capacityNote} tokens after this result]`);
 		}
 		if (notices.length === 0) return undefined;
 		const trailer = "\n" + notices.join("\n");

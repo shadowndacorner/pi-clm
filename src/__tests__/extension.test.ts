@@ -1543,9 +1543,10 @@ describe("pi-clm entry point", () => {
 
 			await emit(harness, "context", { messages: [{ role: "user", content: "hi", timestamp: 1 }] });
 			const patched = await emit(harness, "tool_result", { toolName: "read", toolCallId: "c1", input: {}, content: [{ type: "text", text: "file body" }], isError: false });
-			assert.match(patched[0].content[0].text, /^file body\n\[context: ~\d[\d,]* of 20,000 tokens after this result\]$/);
+			assert.match(patched[0].content[0].text, /^file body\n\[context: ~\d[\d,]* of 20,000 \(soft limit, capacity 100,000\) tokens after this result\]$/);
+			harness.ctx.model = { contextWindow: 20_000 };
 			const empty = await emit(harness, "tool_result", { toolName: "read", toolCallId: "c4", input: {}, content: [], isError: false });
-			assert.match(empty[0].content[0].text, /^\[context: ~/);
+			assert.match(empty[0].content[0].text, /^\[context: ~[\d,]+ of 20,000 tokens after this result\]$/);
 
 			const details = await clmSettingsText(harness);
 			assert.match(details, /One tool per turn +on/);
