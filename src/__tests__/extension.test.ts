@@ -1095,7 +1095,7 @@ describe("pi-clm entry point", () => {
 		} finally { await emit(harness, "session_shutdown", {}); }
 	});
 
-	test("an accepted CLM draft is memory-only and does not require a durable append", async () => {
+	test("accepting a draft needs no append, but a failed durable commit cannot activate it", async () => {
 		const harness = createHarness();
 		clmExtension(harness.pi);
 		await emit(harness, "session_start", {});
@@ -1113,8 +1113,9 @@ describe("pi-clm entry point", () => {
 			const queued = await commit.execute("commit-1", {}, undefined, undefined, harness.ctx);
 			assert.match(String(queued.content[0].text), /queued/);
 			const next = await emit(harness, "context", { messages: raw });
-			assert.equal(next[0].messages[0].content, "not committed");
-			assert.doesNotMatch(JSON.stringify(next[0].messages), /persistence failed/);
+			assert.equal(next[0].messages[0].content, "Solve the task");
+			assert.match(JSON.stringify(next[0].messages), /quarantined/);
+			assert.equal(harness.branch.length, 0);
 		} finally { await emit(harness, "session_shutdown", {}); }
 	});
 
@@ -1141,8 +1142,11 @@ describe("pi-clm entry point", () => {
 		} finally { await emit(harness, "session_shutdown", {}); }
 	});
 
-	test("registers clm commands, allows multiple writes, queues growth, and reloads durable raw context", async () => {
-		const harness = createHarness();
+	test("registers clm commands, allows multiple writes, queues growth, and reloads the durable committed projection", async () => {
+		// Native compaction kept an older message. Its position before the compaction
+		// record must not invalidate a checkpoint committed afterwards.
+		const harness = createHarness([{ id: "ledger-1", type: "message", message: rawConversation()[0] },
+			{ id: "native", type: "compaction", firstKeptEntryId: "ledger-1", summary: "prior work" }]);
 		clmExtension(harness.pi);
 		assert.ok(harness.commands.has("clm"));
 		assert.equal(harness.commands.has("clm-view"), false, "one entry point: /clm opens the panel");
@@ -1177,12 +1181,20 @@ describe("pi-clm entry point", () => {
 				notices.some((text: string) => /context shape: \d+ kept, \d+ edited in place, \d+ dropped, \d+ added/.test(text)),
 				`the acceptance notice must report block shape, not only a size delta: ${notices.join(" | ")}`,
 			);
-			const resumed = createHarness([...harness.branch]);
+			const resumed = createHarness(JSON.parse(JSON.stringify(harness.branch)));
 			clmExtension(resumed.pi);
 			await emit(resumed, "session_start", { reason: "resume" });
 			try {
 				const restored = await emit(resumed, "context", { messages: raw });
-				assert.equal(restored[0].messages[0].content, "Solve the task", "volatile CLM commits are dropped on reload");
+				assert.deepEqual(restored[0].messages, projected[0].messages, "reload restores the committed projection and its confirmation");
+				const incoming = { role: "user", content: "continue the interrupted work", timestamp: 9 };
+				const [continued] = await emit(resumed, "context", { messages: [...raw, incoming] });
+				assert.deepEqual(continued.messages, [...restored[0].messages, incoming]);
+				resumed.branch.push({ id: "new-native", type: "compaction", summary: "new baseline" });
+				await emit(resumed, "session_tree", {});
+				const [reset] = await emit(resumed, "context", { messages: [incoming] });
+				assert.equal(reset.messages[0].content, incoming.content);
+				assert.doesNotMatch(JSON.stringify(reset.messages), /expanded task/);
 			} finally { await emit(resumed, "session_shutdown", {}); }
 		} finally { await emit(harness, "session_shutdown", {}); }
 	});
@@ -1269,21 +1281,18 @@ describe("pi-clm entry point", () => {
 			await commit.execute("commit-1", {}, undefined, undefined, harness.ctx);
 			assert.equal(budgetNotices(await emit(harness, "context", { messages: raw })).length, 0, "same runtime: stale observation ignored");
 
-			const resumed = createHarness([...harness.branch]);
+			const resumed = createHarness(JSON.parse(JSON.stringify(harness.branch)));
 			liveContextExtension(resumed.pi, { editingMode: "clm", budget: { contextBudget: 1000, reserve: 100, remindAtFractions: [0.5] } });
 			resumed.ctx.model = { contextWindow: 100_000 };
 			resumed.ctx.getSystemPrompt = () => "";
 			await emit(resumed, "session_start", { reason: "resume" });
 			try {
-				// Reload drops the volatile commit: the raw transcript is restored, so the old
-				// provider observation is no longer attached to a lost runtime revision.
 				const restored = await emit(resumed, "context", { messages: raw });
-				assert.match(JSON.stringify(restored[0].messages), /large/);
-				assert.doesNotMatch(JSON.stringify(restored[0].messages), /tiny/);
+				assert.match(JSON.stringify(restored[0].messages), /tiny/);
+				assert.equal(budgetNotices(restored).length, 0);
 				await emit(resumed, "session_tree", {});
 				const afterTree = await emit(resumed, "context", { messages: raw });
-				assert.match(JSON.stringify(afterTree[0].messages), /large/);
-				assert.doesNotMatch(JSON.stringify(afterTree[0].messages), /tiny/);
+				assert.match(JSON.stringify(afterTree[0].messages), /tiny/);
 			} finally { await emit(resumed, "session_shutdown", {}); }
 		} finally { await emit(harness, "session_shutdown", {}); }
 	});
@@ -1999,7 +2008,7 @@ describe("pi-clm entry point", () => {
 				const first = await edit(spent.trimEnd(), "verified evidence");
 				assert.match(first, /Committed revision 1/);
 				assert.doesNotMatch(first, /tidy the evidence/);
-				assert.deepEqual(harness.branch.find(e => e.customType === "pi-clm-cleanup-resolved")?.data, [ref]);
+				assert.deepEqual(harness.branch.find(e => e.customType === LIVE_CONTEXT_STATE)?.data.checkpoint.clm.resolvedWarnings, [ref]);
 				const second = await edit("working ".repeat(500), "", "new work ".repeat(800));
 				assert.match(second, /new work/);
 				assert.match(second, /Committed revision 2/);
@@ -2037,8 +2046,8 @@ describe("pi-clm entry point", () => {
 		assert.match(String(queued.content[0].text), /queued/);
 		const projected = await emit(harness, "context", { type: "context", messages: raw });
 		assert.match(JSON.stringify(projected[0].messages), /Investigation complete: parser\.ts is the only relevant file\./);
-		assert.equal(harness.branch.filter((entry) => entry.customType === LIVE_CONTEXT_STATE).length, 0,
-			"the activated commit remains memory-only");
+		assert.equal(harness.branch.filter((entry) => entry.customType === LIVE_CONTEXT_STATE).length, 1,
+			"the activated commit is durable");
 		const notices = projected[0].messages
 			.filter((message: LiveContextMessage) => message.customType === "live-context-notice")
 			.map((message: LiveContextMessage) => String(message.content));

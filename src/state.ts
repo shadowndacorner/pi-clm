@@ -83,6 +83,16 @@ export function isProjectionCheckpoint(value: unknown): value is ProjectionCheck
 	const checkpoint = value as Partial<ProjectionCheckpoint>;
 	return (
 		checkpoint.version === 1 &&
+		(checkpoint.clm === undefined || (
+			checkpoint.clm !== null &&
+			(checkpoint.clm.compactionId === null || typeof checkpoint.clm.compactionId === "string") &&
+			Array.isArray(checkpoint.clm.confirmations) && checkpoint.clm.confirmations.every(c =>
+				c && (c.afterEntryId === null || typeof c.afterEntryId === "string") && Number.isSafeInteger(c.fallbackGap) &&
+				c.fallbackGap >= 0 && c.message?.role === "custom" && c.message.customType === "live-context-notice" && typeof c.message.content === "string") &&
+			Array.isArray(checkpoint.clm.resolvedWarnings) && checkpoint.clm.resolvedWarnings.every(ref => typeof ref === "string") &&
+			Array.isArray(checkpoint.clm.warnings) && checkpoint.clm.warnings.every(w => w && Number.isSafeInteger(w.index) &&
+				w.index >= 0 && typeof w.ref === "string" && typeof w.label === "string")
+		)) &&
 		Number.isInteger(checkpoint.revision) &&
 		Number.isInteger(checkpoint.sourceMessageCount) &&
 		(checkpoint.sourceMessageCount ?? -1) >= 0 &&

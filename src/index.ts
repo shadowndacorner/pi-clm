@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { closeSync, fstatSync, openSync, readSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -39,7 +39,6 @@ import {
 	sourceContentHash,
 	validateAnnotationSource,
 	type ContinuitySessionEntryLike,
-	type CommitConfirmation,
 	type LiveContextAnnotation,
 	type LiveContextRetention,
 } from "./continuity.ts";
@@ -352,7 +351,6 @@ function policyDigest(): string {
 	}
 	let pendingDraft: PendingDraft | undefined;
 	interface RuntimeActive {
-		confirmations?: CommitConfirmation[];
 		revision: number;
 		checkpoint: ProjectionCheckpoint;
 		activatedAt: string;
@@ -362,7 +360,7 @@ function policyDigest(): string {
 		policyEpoch: number;
 		settingsDigest: string;
 	}
-	/** CLM v1 active state is memory-only; durable checkpoint history remains in `state`. */
+	/** Runtime lease for the current projection. The last committed checkpoint is also durable. */
 	let runtimeActive: RuntimeActive | undefined;
 	function activeRevision(): number {
 		return runtimeActive?.revision ?? state.revision;
@@ -756,8 +754,31 @@ function canonicalEntry(value: unknown): string {
 	return JSON.stringify(value);
 }
 
+/** Read only the appended JSONL record, even for long sessions with many checkpoints. */
+function lastSessionRecord(path: string): unknown {
+	const fd = openSync(path, "r");
+	try {
+		let end = fstatSync(fd).size;
+		const chunks: Buffer[] = [];
+		while (end > 0) {
+			const start = Math.max(0, end - 65536);
+			const chunk = Buffer.allocUnsafe(end - start);
+			if (readSync(fd, chunk, 0, chunk.length, start) !== chunk.length) throw new Error("Session file changed while verifying append.");
+			let used = chunk.length;
+			if (chunks.length === 0) while (used && (chunk[used - 1] === 10 || chunk[used - 1] === 13)) used--;
+			const newline = chunk.subarray(0, used).lastIndexOf(10);
+			if (used) chunks.push(chunk.subarray(newline + 1, used));
+			if (newline >= 0) break;
+			end = start;
+		}
+		return JSON.parse(Buffer.concat(chunks.reverse()).toString("utf8"));
+	} finally {
+		closeSync(fd);
+	}
+}
+
 function verifyCustomEntry(ctx: ExtensionContext, expected: unknown, customType = LIVE_CONTEXT_STATE): void {
-	const branch = ctx.sessionManager.getBranch() as Array<{ customType?: string; data?: unknown }>;
+	const branch = ctx.sessionManager.getBranch() as Array<{ id?: string; customType?: string; data?: unknown }>;
 	const last = branch.at(-1);
 	if (!last || last.customType !== customType || canonicalEntry(last.data) !== canonicalEntry(expected)) {
 		throw new Error("Session append did not produce the expected live-context entry in memory.");
@@ -771,10 +792,8 @@ function verifyCustomEntry(ctx: ExtensionContext, expected: unknown, customType 
 			throw new Error("Session append has no verified durable file acknowledgment.");
 		}
 		try {
-			const lines = readFileSync(manager.getSessionFile(), "utf8").trim().split("\n").filter(Boolean);
-			const lastLine = lines.at(-1);
-			const parsed = lastLine ? JSON.parse(lastLine) : undefined;
-			if (!parsed || parsed.customType !== customType || canonicalEntry(parsed.data) !== canonicalEntry(expected)) {
+			const parsed = lastSessionRecord(manager.getSessionFile()) as { id?: string; customType?: string; data?: unknown } | undefined;
+			if (!parsed || parsed.id !== last.id || parsed.customType !== customType || canonicalEntry(parsed.data) !== canonicalEntry(expected)) {
 				throw new Error("Session file did not acknowledge the appended live-context entry.");
 			}
 		} catch (error) {
@@ -830,7 +849,7 @@ function verifyCustomEntry(ctx: ExtensionContext, expected: unknown, customType 
 		}
 	}
 
-	/** CLM rejections are volatile; only off/reset/native compaction are durable transitions. */
+	/** Rejecting a draft leaves the last committed checkpoint intact. */
 	function recordRejection(message: string, beforeTokens: number, afterTokens: number, at: string): void {
 		const lastOutcome = {
 			kind: "rejected" as const,
@@ -954,8 +973,7 @@ function verifyCustomEntry(ctx: ExtensionContext, expected: unknown, customType 
 	}
 
 	/**
-	 * Activate a queued draft once, only at a verified context boundary. CLM active
-	 * state is memory-only: the durable checkpoint is not rewritten. The draft is
+	 * Activate a queued draft once, only at a verified context boundary. The draft is
 	 * published to the mirror before runtime activation. Publication is predicated on
 	 * the draft's own store generation and lease, and the lease is rechecked before the
 	 * visible rename, so rejected/old-branch bytes never become visible.
@@ -1037,25 +1055,25 @@ function verifyCustomEntry(ctx: ExtensionContext, expected: unknown, customType 
 			queueOutcomeNotice("Queued draft was discarded because its lease changed during publication.");
 			return "aborted";
 		}
-		if (draft.resolvedWarnings.length) {
-			try {
-				pi.appendEntry(CLEANUP_RESOLVED, draft.resolvedWarnings);
-				verifyCustomEntry(ctx, draft.resolvedWarnings, CLEANUP_RESOLVED);
-			} catch (error) {
-				quarantineDurableFailure(error, ctx);
-				return "aborted";
-			}
-			for (const ref of draft.resolvedWarnings) cleanup.resolved.add(ref);
-		}
+		const confirmations = [...(activeCheckpoint()?.clm?.confirmations ?? []), {
+			afterEntryId: phaseLeaf,
+			fallbackGap: mirrorMessages.length,
+			message: confirmation,
+		}];
+		const checkpoint: ProjectionCheckpoint = { ...draft.checkpoint, clm: {
+			compactionId: ctx.sessionManager.getBranch().slice().reverse().find(entry => entry.type === "compaction")?.id ?? null,
+			confirmations, resolvedWarnings: draft.resolvedWarnings,
+			warnings: cleanup.checkpointWarnings(draft.checkpoint.projectedMessages),
+		} };
+		if (!persistDurable({ version: 1, enabled: true, revision: draft.generation, checkpoint,
+			lastOutcome: { kind: "applied", message: commitNotice, at: draft.createdAt,
+				beforeEstimate: checkpoint.beforeEstimate, afterEstimate: checkpoint.afterEstimate, estimateUnit: "tokens" },
+		}, ctx)) return "aborted";
+		for (const ref of draft.resolvedWarnings) cleanup.resolved.add(ref);
 		pendingDraft = undefined;
 		runtimeActive = {
 			revision: draft.generation,
-			confirmations: [...(runtimeActive?.confirmations ?? []), {
-				afterEntryId: phaseLeaf,
-				fallbackGap: mirrorMessages.length,
-				message: confirmation,
-			}],
-			checkpoint: draft.checkpoint,
+			checkpoint,
 			activatedAt: draft.createdAt,
 			sessionId: draft.sessionId,
 			lifecycleEpoch: draft.lifecycleEpoch,
@@ -1178,14 +1196,12 @@ function verifyCustomEntry(ctx: ExtensionContext, expected: unknown, customType 
 		if (latestCompactionIndex >= 0 && state.checkpoint) {
 			const branchIndexById = new Map(activeBranch.map((entry, index) => [entry.id, index]));
 			const covered = state.checkpoint.sourceEntries;
-			// Physical ancestry, not mere ID membership: a checkpoint whose covered entries
-			// sit before the newest compaction on the active branch is predated by it.
-			if (!covered || covered.some((entry) => {
-				const index = branchIndexById.get(entry.id);
-				return index === undefined || index < latestCompactionIndex;
-			})) {
-				state = resetProjectionState(state, "Projection predates the newest native compaction.");
-			}
+			// A native compaction can retain messages physically older than its own entry.
+			// New commits name that baseline explicitly. Legacy checkpoints use ancestry.
+			const predatesCompaction = state.checkpoint.clm
+				? state.checkpoint.clm.compactionId !== activeBranch[latestCompactionIndex].id
+				: !covered || covered.some(entry => (branchIndexById.get(entry.id) ?? -1) < latestCompactionIndex);
+			if (predatesCompaction) state = resetProjectionState(state, "Projection predates the newest native compaction.");
 		}
 		checkpointHistory = reconstructLiveContextHistory(branch)
 			.flatMap((snapshot) => snapshot.checkpoint ? [snapshot.checkpoint] : [])
@@ -1197,6 +1213,10 @@ function verifyCustomEntry(ctx: ExtensionContext, expected: unknown, customType 
 		warnedToolCalls.clear();
 		freshReasoning = undefined;
 		cleanup.restore(branch);
+		for (const checkpoint of checkpointHistory) {
+			for (const ref of checkpoint.clm?.resolvedWarnings ?? []) cleanup.resolved.add(ref);
+		}
+		if (state.checkpoint) cleanup.restoreCheckpoint(state.checkpoint);
 		restoreSettings(branch);
 		turnBaseline = undefined;
 		pendingDraft = undefined;
@@ -1339,7 +1359,8 @@ function verifyCustomEntry(ctx: ExtensionContext, expected: unknown, customType 
 			createdAt: at,
 		});
 		if (editingMode === "clm") {
-			// CLM recovery is volatile: do not create a new durable checkpoint here.
+			// The original durable commit remains the recovery anchor on the next reload.
+			if (target.clm) checkpoint.clm = { ...target.clm, warnings: cleanup.checkpointWarnings(checkpoint.projectedMessages) };
 			runtimeActive = {
 				revision,
 				checkpoint,
@@ -1435,8 +1456,9 @@ function verifyCustomEntry(ctx: ExtensionContext, expected: unknown, customType 
 	}
 
 	function withContinuity(ctx: ExtensionContext, messages: LiveContextMessage[]): LiveContextMessage[] {
-		return annotations.length || runtimeActive?.confirmations?.length
-			? projectContinuity(ctx.sessionManager.getBranch(), messages, runtimeActive?.confirmations)
+		const confirmations = activeCheckpoint()?.clm?.confirmations;
+		return annotations.length || confirmations?.length
+			? projectContinuity(ctx.sessionManager.getBranch(), messages, confirmations)
 			: messages;
 	}
 
@@ -2124,6 +2146,7 @@ function verifyCustomEntry(ctx: ExtensionContext, expected: unknown, customType 
 				(details.length > 0 ? `; ${details.join(" and ")}` : "") +
 				` as revision ${rebased.revision}.`;
 			if (editingMode === "clm") {
+				if (target.clm) rebased.clm = { ...target.clm, warnings: cleanup.checkpointWarnings(rebased.projectedMessages) };
 				runtimeActive = {
 					revision: rebased.revision,
 					checkpoint: rebased,
@@ -2563,7 +2586,7 @@ function verifyCustomEntry(ctx: ExtensionContext, expected: unknown, customType 
 			checkpoint = createProjectionCheckpoint({
 				revision,
 				sourceMessages: anchoredSource,
-				sourceEntries: coveredSourceEntries(ctx, baseline.rawMessages),
+				sourceEntries: coveredSourceEntries(ctx, anchoredSource),
 				projectedMessages: planned?.messages ?? result.messages,
 				beforeEstimate: beforeTokens,
 				afterEstimate: afterTokens,

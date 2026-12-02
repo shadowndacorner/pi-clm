@@ -1,5 +1,5 @@
 import { digestMessages, renderMessage } from "./context-document.ts";
-import type { BranchEntryLike } from "./projection.ts";
+import type { BranchEntryLike, ProjectionCheckpoint } from "./projection.ts";
 import type { ContextEditTrace, LiveContextMessage } from "./types.ts";
 
 export const CLEANUP_REMINDER = "pi-clm-cleanup-reminder";
@@ -110,6 +110,20 @@ export class CleanupWarnings {
 				if (this.resolved.has(ref)) continue;
 				this.warnings.set(source, { ref, label });
 			}
+		}
+	}
+
+	checkpointWarnings(messages: LiveContextMessage[]) {
+		return messages.flatMap((message, index) => {
+			const warning = this.warnings.get(message);
+			return warning && !this.resolved.has(warning.ref) ? [{ index, ...warning }] : [];
+		});
+	}
+
+	restoreCheckpoint(checkpoint: ProjectionCheckpoint): void {
+		for (const { index, ref, label } of checkpoint.clm?.warnings ?? []) {
+			const source = checkpoint.projectedMessages[index];
+			if (source) this.warnings.set(source, { ref, label });
 		}
 	}
 

@@ -1,3 +1,4 @@
+import type { CommitConfirmation } from "./continuity.ts";
 import { digestMessages } from "./context-document.ts";
 import type { ContextEditTrace, LiveContextMessage } from "./types.ts";
 
@@ -17,6 +18,13 @@ export interface ProjectionSourceEntry {
 }
 
 export interface ProjectionCheckpoint {
+	/** Published atomically with a CLM commit in the active Pi branch. */
+	clm?: {
+		compactionId: string | null;
+		confirmations: CommitConfirmation[];
+		resolvedWarnings: string[];
+		warnings: Array<{ index: number; ref: string; label: string }>;
+	};
 	version: 1;
 	revision: number;
 	sourceMessageCount: number;

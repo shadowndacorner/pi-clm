@@ -2,7 +2,7 @@
 
 pi-clm lets the model manage its own context. The context the model will see on its next
 request is mirrored to a file; the model edits that file with ordinary tools; the edited
-version becomes its next context. Pi's session history is never rewritten.
+version becomes its next context. CLM appends each activated checkpoint to the active Pi branch. Reloading or reopening the session restores the committed context and includes later messages. Uncommitted drafts expire on restart. The original messages stay in the session history.
 
 ## The mirror
 
